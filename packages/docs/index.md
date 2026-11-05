@@ -7,8 +7,8 @@ hero:
   text: Scalable, Interactive Geospatial Visualization
   tagline: Explore large geospatial embeddings with basemap support, GIS projections & interactive filtering.
   image:
-    light: ./assets/embedding-light.png
-    dark: ./assets/embedding-dark.png
+    light: ./assets/embedding-atlas-light.avif
+    dark: ./assets/embedding-atlas-dark.avif
     alt: a screenshot of geospatial atlas
   actions:
     - theme: brand

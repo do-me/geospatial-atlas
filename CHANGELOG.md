@@ -7,6 +7,20 @@ releases used the `app-vX.Y.Z` prefix). The static web viewer is deployed
 manually; this fork does not publish Python or npm packages — see
 [`docs/RELEASING.md`](docs/RELEASING.md).
 
+## Unreleased
+
+Synchronized with `apple/embedding-atlas` through `24f30fa` (seven commits
+since the previous upstream merge). Desktop version remains v0.0.10.
+
+- Fix notebook `selection(format="predicate")` to return the current SQL
+  predicate, or `None` when no filter is active.
+- Detect untagged MP3/MPEG audio and AAC ADTS frames, rejecting invalid
+  sync-like bytes and preserving image detection.
+- Use smaller AVIF documentation screenshots and frozen Python lockfiles
+  in tests and build helpers.
+- Update CI's Python/uv setup actions while retaining the fork's simplified
+  checks and manual-only Pages deployment.
+
 ## v0.0.10 — 2026-10-16
 
 Source packages are synchronized with `apple/embedding-atlas` through
