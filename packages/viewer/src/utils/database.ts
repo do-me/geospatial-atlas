@@ -1,7 +1,7 @@
 // Copyright (c) 2025 Apple Inc. Licensed under MIT License.
 
 import { streamingRestConnector } from "@embedding-atlas/component";
-import { Coordinator, socketConnector, wasmConnector, type Selection } from "@uwdata/mosaic-core";
+import { Coordinator, wasmConnector, type Selection } from "@uwdata/mosaic-core";
 import * as SQL from "@uwdata/mosaic-sql";
 
 import { isFloatingPointDBType, jsTypeFromDBType, type ColumnDesc, type JSType, type TableDesc } from "./db_types.js";
@@ -24,15 +24,13 @@ export { isFloatingPointDBType, jsTypeFromDBType, type ColumnDesc, type JSType, 
  *  larger ~4 GB ArrayBuffer cap. */
 export async function initializeDatabase(
   coordinator: Coordinator,
-  type: "wasm" | "socket" | "rest",
+  type: "wasm" | "rest",
   uri: string | null | undefined = undefined,
 ) {
-  const db = await createDuckDB();
   if (type == "wasm") {
-    const conn = await wasmConnector({ duckdb: db.duckdb, connection: db.connection });
-    coordinator.databaseConnector(conn);
-  } else if (type == "socket") {
-    const conn = await socketConnector({ uri: uri ?? "" });
+    // Only the in-browser connector needs a DuckDB-WASM instance; rest queries a server.
+    const db = await createDuckDB();
+    const conn = wasmConnector({ duckdb: db.duckdb, connection: db.connection });
     coordinator.databaseConnector(conn);
   } else if (type == "rest") {
     const conn = streamingRestConnector({ uri: uri ?? "" });
@@ -78,16 +76,6 @@ export function formatColumnType(t: string): string {
   return t;
 }
 
-export interface EmbeddingLegend {
-  indexColumn: string;
-  legend: {
-    label: string;
-    color: string;
-    predicate: any;
-    count: number;
-  }[];
-}
-
 export async function columnDescriptions(coordinator: Coordinator, table: string): Promise<ColumnDesc[]> {
   let result = Array.from(await coordinator.query(`DESCRIBE ${table}`));
   return result.map((column) => ({
@@ -117,10 +105,28 @@ export async function distinctCountBatch(
   let result = new Map<string, number>();
   if (columns.length === 0) return result;
   let sel = columns.map((c, i) => `APPROX_COUNT_DISTINCT(${SQL.column(c)}) AS "c${i}"`).join(", ");
-  let row = (await coordinator.query(`SELECT ${sel} FROM ${table}`)).get(0);
+  let row = (await coordinator.query(`SELECT ${sel} FROM ${table}`))?.get?.(0);
+  if (row == null) return result;
   for (let i = 0; i < columns.length; i++) {
-    let v = row[`c${i}`];
+    let key = `c${i}`;
+    if (!(key in row)) continue;
+    let v = row[key];
     result.set(columns[i], typeof v === "bigint" ? Number(v) : v);
   }
   return result;
+}
+
+/** The number of distinct non-null values of an expression (optionally of the rows matching a predicate). */
+export async function distinctCountExpr(
+  coordinator: Coordinator,
+  table: string,
+  expr: SQL.ExprNode,
+  predicate: SQL.ExprNode | null = null,
+): Promise<number> {
+  let q = SQL.Query.from(table).select({ count: SQL.sql`COUNT(DISTINCT ${expr})::INT` });
+  if (predicate != null) {
+    q = q.where(predicate);
+  }
+  let r: any = await coordinator.query(q);
+  return Number(r.get(0).count);
 }

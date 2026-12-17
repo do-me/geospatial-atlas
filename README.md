@@ -87,7 +87,7 @@ uv run geospatial-atlas your_dataset_with_lat_lon_coords.parquet --text your_nam
 The screenshots above were created with these two datasets:
 
 - [Overture Maps Places](https://docs.overturemaps.org/guides/places/), download with `uvx overturemaps download -f geoparquet --type=place -o places.parquet`
-- [Foursquare 100M Places](https://huggingface.co/datasets/do-me/foursquare_places_100M), [direct download]()
+- [Foursquare 100M Places](https://huggingface.co/datasets/do-me/foursquare_places_100M), [direct download](<>)
 - [50k poorly geocoded news](https://huggingface.co/datasets/do-me/50k_poorly_geocoded_news), [direct download](https://huggingface.co/datasets/do-me/50k_poorly_geocoded_news/resolve/main/geocoded_news.parquet)
 
 ## Desktop app releases

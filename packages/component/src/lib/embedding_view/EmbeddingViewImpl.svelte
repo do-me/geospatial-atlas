@@ -1,21 +1,10 @@
 <!-- Copyright (c) 2025 Apple Inc. Licensed under MIT License. -->
 <script lang="ts" module>
   interface Props<Selection> {
-    data: {
-      x: Float32Array<ArrayBuffer>;
-      y: Float32Array<ArrayBuffer>;
-      /** When set, ``x``/``y`` are ignored and the renderer unpacks
-       *  these via a one-shot u32 → f32 GPU compute pass. */
-      xPacked?: Uint32Array<ArrayBuffer> | null;
-      yPacked?: Uint32Array<ArrayBuffer> | null;
-      coordsBoundsX?: [number, number] | null;
-      coordsBoundsY?: [number, number] | null;
-      category: Uint8Array<ArrayBuffer> | null;
-    };
-    /** Set when the parent already projected ``data.y`` to Mercator on
-     *  the server (GIS Path C optimisation). The internal projection
-     *  loop is then a no-op pass-through. */
-    yIsAlreadyMercator?: boolean;
+    layers: ResolvedLayer[];
+    /** Number of points in the main data (for the status bar). */
+    pointCount: number;
+    /** Category colors of the main data (for the selection markers). */
     categoryCount: number;
     categoryColors: string[] | null;
     width: number;
@@ -23,10 +12,6 @@
     pixelRatio: number;
     theme: ThemeConfig | null;
     config: EmbeddingViewConfig | null;
-    totalCount: number | null;
-    maxDensity: number | null;
-    labels?: Label[] | null;
-    queryClusterLabels: ((clusters: Rectangle[][]) => Promise<(LabelContent | null)[]>) | null;
     tooltip: Selection | null;
     selection: Selection[] | null;
     querySelection: ((x: number, y: number, unitDistance: number) => Promise<Selection | null>) | null;
@@ -39,8 +24,8 @@
     onTooltip: ((value: Selection | null) => void) | null;
     onSelection: ((value: Selection[] | null) => void) | null;
     onRangeSelection: ((value: Rectangle | Point[] | null) => void) | null;
+    onLayerValues: ((values: LayerValues[]) => void) | null;
     cache: Cache | null;
-    cacheIdentifier?: any | null;
   }
 
   interface Cluster {
@@ -102,7 +87,7 @@
 
 <script lang="ts">
   import { deepEquals, interactionHandler, objectHash, type CursorValue } from "@embedding-atlas/utils";
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
 
   import EditableRectangle from "./EditableRectangle.svelte";
   import Lasso from "./Lasso.svelte";
@@ -117,14 +102,26 @@
   maplibregl.addProtocol("pmtiles", pmtilesProtocol.tile);
 
   import { defaultCategoryColors } from "../colors.js";
-  import { isPerfEnabled, record as perfRecord, setPointCount as perfSetPointCount } from "./perf_recorder.js";
+  import { devicePixelRatio } from "../device_pixel_ratio.js";
   import { pointDistance, throttleTooltip, type Point, type Rectangle, type ViewportState } from "../utils.js";
-  import { Viewport } from "../viewport_utils.js";
-  import { EmbeddingRenderer } from "../webgpu_renderer/renderer.js";
+  import { projectLatArray, Viewport } from "../viewport_utils.js";
+  import { EmbeddingRenderer, type RendererLayer, type RendererSource } from "../webgpu_renderer/renderer.js";
   import { isWebGPUAvailable, requestWebGPUDevice, waitForGPUQueue } from "../webgpu_renderer/utils.js";
+  import { isPerfEnabled, record as perfRecord, setPointCount as perfSetPointCount } from "./perf_recorder.js";
   import { customComponentAction, customComponentProps } from "./custom_component_helper.js";
   import type { EmbeddingViewConfig } from "./embedding_view_config.js";
-  import { layoutLabels, type LabelWithPlacement } from "./labels.js";
+  import { layoutLabels, type LabelGroup, type LabelWithPlacement } from "./labels.js";
+  import { drawClusterLabels, onFontsLoaded, type ClusterLabel } from "./label_canvas.js";
+  import { LabelLayers, type LayerLabels } from "./label_layers.js";
+  import {
+    MAX_DENSITY_CATEGORIES,
+    type AutoLabels,
+    type LabelSnapshot,
+    type LayerValues,
+    type ResolvedLabelsLayer,
+    type ResolvedLayer,
+    type ResolvedSource,
+  } from "./layers.js";
   import { simplifyPolygon } from "./simplify_polygon.js";
   import { resolveTheme, type ThemeConfig } from "./theme.js";
   import type { Cache, CustomComponent, Label, LabelContent, OverlayProxy } from "./types.js";
@@ -140,8 +137,8 @@
   type Selection = $$Generic<SelectionBase>;
 
   let {
-    data = { x: new Float32Array(), y: new Float32Array(), category: null },
-    yIsAlreadyMercator = false,
+    layers = [],
+    pointCount = 0,
     categoryCount = 1,
     categoryColors = null,
     width = 800,
@@ -149,10 +146,6 @@
     pixelRatio = 2,
     theme = null,
     config = null,
-    totalCount = null,
-    maxDensity = null,
-    labels = null,
-    queryClusterLabels = null,
     tooltip = null,
     selection = null,
     querySelection = null,
@@ -165,52 +158,26 @@
     onTooltip = null,
     onSelection = null,
     onRangeSelection = null,
+    onLayerValues = null,
     cache = null,
-    cacheIdentifier = undefined,
   }: Props<Selection> = $props();
-
-  let showClusterLabels = true;
 
   let colorScheme = $derived(config?.colorScheme ?? "light");
   let resolvedTheme = $derived(resolveTheme(theme, colorScheme));
   let resolvedCategoryColors = $derived(categoryColors ?? defaultCategoryColors(categoryCount));
 
   let isGis = $derived(config?.isGis ?? false);
-  // Mercator-project the y (latitude) array on the JS side so the WGSL
-  // shader can stay in projected coordinates. The naive form iterated
-  // ``Viewport.projectLat`` 75 M times — ~7 s on Apple-Silicon Chrome and
-  // the single biggest synchronous block in the entire cold-start path.
-  // The optimised loop inlines the math (no function calls), folds the
-  // ``Math.PI`` constants out of the inner loop, and runs ~10× faster.
-  // Better still would be doing this in the vertex shader (one Mercator per
-  // visible point per frame instead of 75 M up-front); leaving that as a
-  // follow-up so we don't reshape the renderer in this change.
-  let internalDataY = $derived.by(() => {
-    if (isGis && data.y && !yIsAlreadyMercator) {
-      const inY = data.y;
-      const n = inY.length;
-      const y = new Float32Array(n);
-      const PI4 = Math.PI / 4;
-      const PI180 = Math.PI / 180;
-      const RAD_DEG = 180 / Math.PI;
-      const log = Math.log;
-      const tan = Math.tan;
-      const __t0 = typeof performance !== "undefined" ? performance.now() : 0;
-      for (let i = 0; i < n; i++) {
-        const latRad = inY[i] * PI180;
-        y[i] = log(tan(PI4 + latRad * 0.5)) * RAD_DEG;
-      }
-      if (typeof performance !== "undefined" && n > 1_000_000) {
-        const w: any = window as any;
-        if (!w.__atlasMercatorLogged) {
-          w.__atlasMercatorLogged = true;
-          console.log(`[atlas-stage] mercator-loop ${(performance.now() - __t0).toFixed(0)}ms n=${n}`);
-        }
-      }
-      return y;
-    }
-    return data.y;
-  });
+  let mapContainer: HTMLElement | undefined = $state();
+  let map: maplibregl.Map | undefined = $state();
+
+  let mapStyle = $derived(
+    isGis ? (config?.mapStyle !== undefined ? config.mapStyle : "https://tiles.openfreemap.org/styles/liberty") : null,
+  );
+  let basemapAttribution = $derived(
+    typeof mapStyle === "string" && mapStyle.toLowerCase().includes("openfreemap")
+      ? "OpenFreeMap © OpenMapTiles Data from OpenStreetMap"
+      : null,
+  );
 
   // In GIS mode, the minimum scale corresponds to MapLibre zoom level 1.
   // Below this, MapLibre's jumpTo can't keep up and the map/point layers diverge.
@@ -252,29 +219,20 @@
   let pointLocation = $derived(resolvedViewport.pixelLocationFunction());
   let coordinateAtPoint = $derived(resolvedViewport.coordinateAtPixelFunction());
 
-  let preventHover = $state(false);
-  // True while the user is actively interacting (drag or recent wheel).
-  // Used to drop the effective downsample cap so high-frame-rate pan stays
-  // fluent at very large datasets — the configured cap only kicks in once
-  // the gesture ends and the renderer has time to draw the full sample.
+  let perfOverrides = (typeof window !== "undefined" ? (window as any).__atlasPerfOverrides : null) ?? null;
+
+  // CSS-pan fast path for very large datasets (>20M points): translate the rendered canvas during drag
+  // and re-render once on release so panning stays 60fps even when a single GPU frame takes >100ms.
+  const CSS_PAN_POINT_THRESHOLD = 20_000_000;
   let isInteracting = $state(false);
-  // Set to true after the first full (non-interactive) render. Gating
-  // skipDownsampleCompute on this avoids drawing from an empty
-  // compact_indices buffer when a user starts panning before the initial
-  // render lands.
-  let hasInitialFrame = $state(false);
-  // Wall-clock time of the last full downsample compute. Kept for
-  // diagnostics / Playwright assertions; the live render path no longer
-  // refreshes mid-gesture (see skipDownsampleCompute below) — re-compute
-  // happens on gesture release once isInteracting flips false.
-  let lastFullComputeAt = $state(0);
   let isPanning = false;
   let interactionDecayTimer: ReturnType<typeof setTimeout> | null = null;
+  let renderedViewport: { x: number; y: number; scale: number } | null = null;
+
   function bumpInteraction() {
     isInteracting = true;
     if (interactionDecayTimer != null) clearTimeout(interactionDecayTimer);
     interactionDecayTimer = setTimeout(() => {
-      // A held drag remains active even when input events arrive slowly.
       if (!isPanning) isInteracting = false;
       interactionDecayTimer = null;
     }, 150);
@@ -289,43 +247,28 @@
     isInteracting = false;
   }
 
-  // Wheel-zoom suppression. Mid-wheel, every tick changes ``scale`` —
-  // and at 322 M points each render is 25-90 s, so a continuous scroll
-  // queues N stale renders that the user will never see anyway. Hide
-  // the canvas the instant a wheel tick fires, suppress every render
-  // until 500 ms after the last tick, then reveal the canvas and let
-  // the reactive system fire ONE render at the final zoom level.
-  // ``viewportState`` keeps updating throughout the gesture so when
-  // we un-suppress, ``$effect.pre`` sees the final scale and renders
-  // exactly once.
-  let isWheeling = $state(false);
-  let wheelEndTimer: ReturnType<typeof setTimeout> | null = null;
-  const WHEEL_END_DEBOUNCE_MS = 500;
-  function bumpWheel() {
-    if (!isWheeling) {
-      isWheeling = true;
-      // Hide the canvas instantly. CSS opacity is the lightest hammer:
-      // it doesn't change layout, it leaves the WebGPU swap-chain
-      // texture intact, and the GPU compositor short-circuits the
-      // composited frame contribution. visibility:hidden would also
-      // disable hit-testing on overlapping SVG handlers, which we
-      // still want active for the wheel handler to keep capturing.
-      if (canvas) canvas.style.opacity = "0";
-    }
-    if (wheelEndTimer != null) clearTimeout(wheelEndTimer);
-    wheelEndTimer = setTimeout(() => {
-      isWheeling = false;
-      wheelEndTimer = null;
-      if (canvas) canvas.style.opacity = "";
-      // Force the reactive render path. ``$effect.pre`` re-runs because
-      // ``isWheeling`` is read inside it, but the renderer's own
-      // ``setProps`` change-detection may decide nothing changed if
-      // we suppressed only one render in the gesture (rare). Calling
-      // setNeedsRender explicitly guarantees the gesture's final
-      // viewport actually paints.
-      setNeedsRender();
-    }, WHEEL_END_DEBOUNCE_MS);
+  function cssPanDelta() {
+    if (!renderedViewport) return null;
+    const dx = resolvedViewportState.x - renderedViewport.x;
+    const dy = resolvedViewportState.y - renderedViewport.y;
+    const s = renderedViewport.scale;
+    const sx = width < height ? s * (height / width) : s;
+    const sy = width < height ? s : s * (width / height);
+    return { dxCss: -dx * sx * (width / 2), dyCss: dy * sy * (height / 2) };
   }
+
+  function bumpDbg(key: string) {
+    if (typeof window === "undefined") return;
+    const dbg = ((window as any).__atlasPanDbg ??= {
+      cssPanApplied: 0,
+      clearedViaGpuDone: 0,
+      renderCalls: 0,
+      lastTransform: "",
+    });
+    dbg[key] = (dbg[key] ?? 0) + 1;
+  }
+
+  let preventHover = $state(false);
 
   function compareSelection(a: Selection, b: Selection) {
     return a.x == b.x && a.y == b.y && a.category == b.category && a.text == b.text;
@@ -365,8 +308,13 @@
     onRangeSelection?.(newValue);
   }
 
-  let clusterLabels: LabelWithPlacement[] = $state([]);
-  let statusMessage: string | null = $state(null);
+  // Replaced as a whole (not deeply reactive: the labels are drawn in every frame, see drawClusterLabels).
+  let clusterLabels: ClusterLabel[] = $state.raw([]);
+  let labelCanvas: HTMLCanvasElement | null = $state(null);
+  // Bumped to redraw the labels (when an image label or a web font loads).
+  let labelRedraws = $state(0);
+  let labelsGeneratingCount = $state(0);
+  let statusMessage: string | null = $derived(labelsGeneratingCount > 0 ? "Generating labels..." : null);
 
   let selectionMode = $state<"marquee" | "lasso" | "none">("none");
 
@@ -377,198 +325,141 @@
   let renderer: EmbeddingRenderer | null = $state(null);
   let webGPUError: string | null = $state(null);
 
-  let mapContainer: HTMLElement | undefined = $state();
-  let map: maplibregl.Map | undefined = $state();
+  interface LayerViewingParameters {
+    /** Point size for the tooltip / selection markers (before clamping for rendering). */
+    pointSize: number;
+    renderLayers: RendererLayer[];
+    sources: Record<string, RendererSource>;
+    /** Effective values of the points and density layers (reported with onLayerValues), by layer key. */
+    values: Record<string, LayerValues>;
+  }
 
-  let minimumDensity = $derived(config?.minimumDensity ?? 1 / 16);
-  // Allow URL params (?downsampleMax=, ?densityWeight=, ?pointSize=) to override
-  // the spec for ad-hoc perf experiments without rebuilding.
-  let perfOverrides = (typeof window !== "undefined" ? (window as any).__atlasPerfOverrides : null) ?? null;
-  let userPointSize = $derived(perfOverrides?.pointSize ?? config?.pointSize ?? null);
-  let mode = $derived(perfOverrides?.renderMode ?? config?.mode ?? "points");
-  let autoLabelEnabled = $derived(config?.autoLabelEnabled);
-  let downsampleMaxPoints = $derived(perfOverrides?.downsampleMaxPoints ?? config?.downsampleMaxPoints ?? 4000000);
-  let downsampleDensityWeight = $derived(
-    perfOverrides?.downsampleDensityWeight ?? config?.downsampleDensityWeight ?? 5,
-  );
-  // Cap to use during active drag/wheel. Defaults to a value that keeps
-  // 75M-row Overture parquets at >20fps on Apple Silicon WebGPU; opt-out
-  // via downsampleMaxPointsInteractive=null in config or ?interactiveCap=0
-  // in the URL.
-  let downsampleMaxPointsInteractive = $derived(
-    // Explicit Infinity / very large value disables the adaptive cap.
-    // ?? short-circuits on null and undefined, so we deliberately use a
-    // sentinel here: the caller can pass Infinity to opt out without
-    // having to know the configured `downsampleMaxPoints`.
-    perfOverrides && "downsampleMaxPointsInteractive" in perfOverrides
-      ? perfOverrides.downsampleMaxPointsInteractive
-      : (config?.downsampleMaxPointsInteractive ?? 200_000),
-  );
-  let effectiveDownsampleMaxPoints = $derived.by(() => {
-    // Once we have an initial frame, ``skipDownsampleCompute`` is true
-    // during interaction — the compute pass is skipped and the renderer
-    // reuses the previously compacted indices via ``drawIndirect``. In
-    // that mode the GPU draws exactly the instance count baked into
-    // ``indirectArgsBuffer`` from the LAST full render. Shrinking
-    // ``downsampleMaxPoints`` here would shrink ``compactIndicesBuffer``
-    // (its size is derived from ``maxPoints``), but ``indirectArgsBuffer``
-    // would still carry the old high count — ``points_compacted_vs`` then
-    // reads compact_indices[0..oldCount] from the now-smaller buffer,
-    // overflows it, and trips the macOS GPU watchdog
-    // (``kIOGPUCommandBufferCallbackErrorTimeout``). That cascade was the
-    // root cause of the 322 M-row world-view crash on rapid pan/zoom.
-    //
-    // Skipping the compute pass already makes mid-gesture frames cheap
-    // (drawIndirect over the prior compact set is ~2-3 ms), so the
-    // interactive cap buys us nothing — keep the buffer at its full
-    // allocated size for the entire gesture lifetime.
-    if (isInteracting && downsampleMaxPointsInteractive != null && Number.isFinite(downsampleMaxPointsInteractive)) {
-      if (hasInitialFrame) {
-        return downsampleMaxPoints;
-      }
-      return Math.min(downsampleMaxPoints, downsampleMaxPointsInteractive as number);
-    }
-    return downsampleMaxPoints;
-  });
-  let effectiveDownsampleDensityWeight = $derived.by(() => {
-    // Density weighting buys nothing while the user is dragging — the
-    // renderer otherwise pays for accumulate + blur over all 75M points
-    // every frame just to bias sampling that's about to be redrawn.
-    if (isInteracting) return 0;
-    // At very large N the accumulate pass (one atomic add per point
-    // into a ~480-cell density grid) becomes pathologically slow on
-    // wide-angle views. At world-view zoom on the 322 M eubucco file,
-    // ~250 M points concentrate over Europe — every grid cell sees
-    // ~500 K serialized atomic adds, the single Metal command buffer
-    // runs >5 s, and the macOS GPU watchdog kills it (→ device.lost).
-    // Skipping density weighting falls back to uniform random
-    // sampling: with downsampleMaxPoints=4 M the acceptance rate is
-    // ~1 % either way, so the visual difference is invisible at 322 M.
-    // ``mode == "density"`` still runs accumulate via wantsDensityOverlay
-    // (the user explicitly asked for the density visualisation), so
-    // this gate is points-mode only.
-    const n = (data.xPacked?.length ?? 0) || (data.x?.length ?? 0);
-    if (mode != "density" && n > 50_000_000) return 0;
-    return downsampleDensityWeight;
-  });
-  let mapStyle = $derived(
-    isGis ? (config?.mapStyle !== undefined ? config.mapStyle : "https://tiles.openfreemap.org/styles/liberty") : null,
-  );
-  let basemapAttribution = $derived(
-    typeof mapStyle === "string" && mapStyle.toLowerCase().includes("openfreemap")
-      ? "OpenFreeMap © OpenMapTiles Data from OpenStreetMap"
-      : null,
-  );
-
-  let viewingParams = $derived(
-    viewingParameters(
-      maxDensity ?? (totalCount ?? data.x.length) / 4,
+  function sourceViewingParameters(source: ResolvedSource, minimumDensity: number, userPointSize: number | null) {
+    return viewingParameters(
+      source.maxDensity ?? (source.totalCount ?? source.x.length) / 4,
       minimumDensity,
       resolvedViewportState.scale,
       pixelWidth,
       pixelHeight,
       pixelRatio,
       userPointSize,
-    ),
-  );
-
-  let pointSize = $derived(viewingParams.pointSize);
-
-  let needsUpdateLabels = true;
-  let previousLabels: Label[] | null = null;
-
-  // The viewport at time of the last actual WebGPU render. When a gesture
-  // is a pure pan (scale unchanged), we skip the compute+draw pipeline
-  // entirely and CSS-translate the already-rendered canvas by the pixel
-  // delta between renderedViewport and the current viewport. This is
-  // analogous to how maplibre's basemap tiles pan: the expensive work
-  // (rasterising points at 4M cap) runs once, then pan is pure compositing.
-  // On pan end, or if the pan distance exceeds ~half the viewport (at
-  // which point the canvas would expose blank edges), we re-render.
-  let renderedViewport: { x: number; y: number; scale: number } | null = null;
-
-  function cssPanDelta() {
-    if (!renderedViewport) return null;
-    const dx = resolvedViewportState.x - renderedViewport.x;
-    const dy = resolvedViewportState.y - renderedViewport.y;
-    const s = renderedViewport.scale;
-    // Same aspect-corrected scaling the Viewport matrix uses — keeps CSS
-    // translate pixel-perfect against where a fresh render would have
-    // placed the same world coordinates.
-    const sx = width < height ? s * (height / width) : s;
-    const sy = width < height ? s : s * (width / height);
-    const dxCss = -dx * sx * (width / 2);
-    const dyCss = dy * sy * (height / 2);
-    return { dxCss, dyCss };
+    );
   }
 
-  function applyCssPan() {
-    if (!canvas) return;
-    const d = cssPanDelta();
-    if (!d) return;
-    canvas.style.transform = `translate(${d.dxCss}px, ${d.dyCss}px)`;
+  /** The color of a density layer that has more categories than MAX_DENSITY_CATEGORIES.
+   *  A constant array, so the renderer's layer inputs don't change on every frame. */
+  const tooManyCategoriesDensityColors = ["#7f7f7f"];
+
+  function computeLayerViewingParameters(layers: ResolvedLayer[]): LayerViewingParameters {
+    let sources: Record<string, RendererSource> = {};
+    let renderLayers: RendererLayer[] = [];
+    let values: LayerViewingParameters["values"] = {};
+    let round = (v: number) => Math.round(v * 1000) / 1000;
+    // Tooltip and selection markers are for points of the main data: size them like the main data's points
+    // layer, or the first points layer if no points layer draws the main data.
+    let markerPointSize: number | null = null;
+    let mainMarkerPointSize: number | null = null;
+    // Points are drawn smaller when a density layer is present (matches the previous density mode).
+    let hasDensity = layers.some((l) => l.type == "density");
+    for (let layer of layers) {
+      if (layer.type == "labels") {
+        continue;
+      }
+      let source = layer.source;
+      let y = isGis && !source.yIsProjected ? projectLatArray(source.y) : source.y;
+      sources[source.key] = { x: source.x, y, category: source.category, mask: source.mask };
+      switch (layer.type) {
+        case "points": {
+          let effectivePointSize = perfOverrides?.pointSize ?? layer.pointSize;
+          let params = sourceViewingParameters(source, layer.minimumDensity, effectivePointSize);
+          markerPointSize = markerPointSize ?? params.pointSize;
+          if (source.key == "main") {
+            mainMarkerPointSize = mainMarkerPointSize ?? params.pointSize;
+          }
+          // Points are drawn by area coverage, so any size works (sizes below a pixel fade out smoothly). The
+          // automatic size keeps a minimum, so zoomed-out views stay visible; a specified size is used as is.
+          let renderedPointSize =
+            effectivePointSize != null ? params.pointSize : Math.max(hasDensity ? 1 : 3, params.pointSize);
+          let pointsAlpha = layer.opacity == "auto" ? params.pointsAlpha : layer.opacity;
+          values[layer.key] = {
+            type: "points",
+            id: layer.id,
+            opacity: round(pointsAlpha),
+            pointSize: round(renderedPointSize / pixelRatio),
+          };
+          renderLayers.push({
+            key: layer.key,
+            type: "points",
+            source: source.key,
+            categoryCount: layer.useCategory ? source.categoryCount : 1,
+            categoryColors: layer.categoryColors,
+            pointSize: renderedPointSize,
+            pointAlpha: params.pointAlpha,
+            pointsAlpha: pointsAlpha,
+            densityScaler: params.densityScaler,
+            densityQuantizationStep: 0.1,
+            densityAlpha: 0,
+            contoursAlpha: 0,
+            downsampleMaxPoints: perfOverrides?.downsampleMaxPoints ?? layer.downsampleMaxPoints,
+            downsampleDensityWeight: perfOverrides?.downsampleDensityWeight ?? layer.downsampleDensityWeight,
+          });
+          break;
+        }
+        case "density": {
+          let params = sourceViewingParameters(source, layer.minimumDensity, null);
+          let alpha = layer.opacity == "auto" ? params.densityAlpha : layer.opacity;
+          let tooManyCategories = layer.useCategory && source.categoryCount > MAX_DENSITY_CATEGORIES;
+          let useCategories = layer.useCategory && !tooManyCategories;
+          values[layer.key] = { type: "density", id: layer.id, opacity: round(alpha) };
+          renderLayers.push({
+            key: layer.key,
+            type: "density",
+            source: source.key,
+            categoryCount: useCategories ? source.categoryCount : 1,
+            // With too many categories, the density of all categories is drawn together in a neutral color
+            // (using the first category's color would suggest it's the density of that category only).
+            categoryColors: tooManyCategories ? tooManyCategoriesDensityColors : layer.categoryColors,
+            pointSize: params.pointSize,
+            pointAlpha: 0,
+            pointsAlpha: 0,
+            densityScaler: params.densityScaler,
+            densityQuantizationStep: 0.1,
+            densityAlpha: layer.fill ? alpha : 0,
+            contoursAlpha: layer.contours ? alpha : 0,
+            downsampleMaxPoints: null,
+            downsampleDensityWeight: 0,
+          });
+          break;
+        }
+      }
+    }
+    markerPointSize = mainMarkerPointSize ?? markerPointSize;
+    if (markerPointSize == null) {
+      let firstSource = layers.find((l) => l.type != "labels")?.source;
+      markerPointSize =
+        firstSource != null
+          ? sourceViewingParameters(firstSource, config?.minimumDensity ?? 1 / 16, config?.pointSize ?? null).pointSize
+          : 3 * pixelRatio;
+    }
+    return { pointSize: markerPointSize, renderLayers, sources, values };
   }
 
-  function clearCssPan() {
-    if (canvas) canvas.style.transform = "";
-  }
+  let layerViewingParams = $derived(computeLayerViewingParameters(layers));
 
-  // Debug counters exposed on window for Playwright — lets a test assert
-  // the CSS-pan path actually ran and the clear happened only after GPU
-  // present. Cheap, stripped by tree-shaking if __atlasPerfEnabled is
-  // never set on window.
-  function bumpDbg(key: string) {
-    if (typeof window === "undefined") return;
-    const dbg = ((window as any).__atlasPanDbg ??= {
-      cssPanApplied: 0,
-      cssPanSkipped_noInteract: 0,
-      cssPanSkipped_noRendered: 0,
-      cssPanSkipped_scaleChanged: 0,
-      cssPanSkipped_overLimit: 0,
-      clearedViaGpuDone: 0,
-      renderCalls: 0,
-      lastTransform: "",
-    });
-    dbg[key] = (dbg[key] ?? 0) + 1;
-  }
+  let pointSize = $derived(layerViewingParams.pointSize);
 
   $effect.pre(() => {
-    if (labels !== previousLabels) {
-      previousLabels = labels;
-      needsUpdateLabels = true;
-    }
-
-    // Wheel-zoom suppression: mid-gesture, every tick changes scale
-    // and would otherwise queue a 25-90 s render at 322 M points. We
-    // hide the canvas in ``bumpWheel`` and short-circuit here. The
-    // 500 ms wheel-end timer flips ``isWheeling`` false and triggers
-    // setNeedsRender so a SINGLE render fires at the final zoom.
-    // Note: read isWheeling INSIDE the effect so Svelte's reactivity
-    // re-runs us when the flag flips back to false. ``viewportState``
-    // continues to update during the gesture, so the post-flip render
-    // sees the final scale + position.
-    if (isWheeling) {
-      return;
-    }
-    // CSS-pan fast path: mid-gesture, scale unchanged, and the canvas
-    // bitmap still covers the viewport. Zero GPU work — the user's
-    // insight that "if I'm only panning, the points are already there".
-    if (!isInteracting) {
-      bumpDbg("cssPanSkipped_noInteract");
-    } else if (renderedViewport == null) {
-      bumpDbg("cssPanSkipped_noRendered");
-    } else if (Math.abs(resolvedViewportState.scale - renderedViewport.scale) >= 1e-9) {
-      bumpDbg("cssPanSkipped_scaleChanged");
-    } else if (isInteracting && renderedViewport != null && canvas != null) {
+    // On massive datasets (>20M points), pure-pan gestures CSS-translate the already-rendered
+    // canvas and re-render once on gesture release.
+    if (
+      pointCount > CSS_PAN_POINT_THRESHOLD &&
+      isInteracting &&
+      renderedViewport != null &&
+      canvas != null &&
+      Math.abs(resolvedViewportState.scale - renderedViewport.scale) < 1e-9
+    ) {
       const d = cssPanDelta();
       if (d != null) {
-        // Always apply CSS-pan during interaction — never fall through
-        // to a mid-gesture re-render, which causes a visible flash as
-        // the canvas briefly shows old content at its un-translated DOM
-        // position. Accept blank edges at extreme pan distances; the
-        // user either stays within the cached region or tolerates a
-        // bit of unrendered margin. The single re-render happens on
-        // gesture release.
         const t = `translate(${d.dxCss}px, ${d.dyCss}px)`;
         canvas.style.transform = t;
         bumpDbg("cssPanApplied");
@@ -578,163 +469,73 @@
         return;
       }
     }
-    // Deliberately NOT clearing the CSS transform here. If we cleared it
-    // before the new render lands on the canvas, there's a visible gap
-    // (CSS style change is synchronous, GPU presentation is not) where
-    // the old bitmap sits at its un-translated DOM position while the
-    // basemap is already at the new viewport — that's the "points
-    // disappear" flash during release. The render() function clears the
-    // transform after the GPU has finished presenting the new frame.
 
     let needsRender = renderer?.setProps({
-      mode: mode,
       colorScheme: colorScheme,
       viewportX: resolvedViewportState.x,
       viewportY: resolvedViewportState.y,
       viewportScale: resolvedViewportState.scale,
       width: pixelWidth,
       height: pixelHeight,
-      x: data.x,
-      y: internalDataY,
-      // Packed pass-through. When set, the renderer ignores ``x``/``y``
-      // and unpacks via the GPU compute pass — see ``unpack.wgsl``.
-      // ``yIsAlreadyMercator`` is enforced upstream in
-      // ``EmbeddingViewMosaic`` (always true for the precomputed-u32
-      // path), so the renderer never needs to re-project these.
-      xPacked: data.xPacked ?? null,
-      yPacked: data.yPacked ?? null,
-      coordsBoundsX: data.coordsBoundsX ?? null,
-      coordsBoundsY: data.coordsBoundsY ?? null,
-      category: data.category,
-      categoryCount,
-      categoryColors: resolvedCategoryColors,
-      downsampleMaxPoints: effectiveDownsampleMaxPoints,
-      downsampleDensityWeight: effectiveDownsampleDensityWeight,
-      // Reuse the last compacted set for the entire duration of an
-      // interaction — no downsample/compact passes mid-gesture. At
-      // 322 M-row scale a single full compute is multi-hundred-MB of
-      // intermediate GPU buffers; running it every 200 ms during a
-      // pan was ratcheting the renderer process past macOS jetsam
-      // and killing the tab after a few seconds. Trade-off: points
-      // entering the viewport during a long zoom-and-drag don't
-      // appear until release. Acceptable — the release re-render
-      // catches up.
-      skipDownsampleCompute:
-        isInteracting &&
-        hasInitialFrame &&
-        // When cap is 0 the stale indirect-args from the last non-zero compute
-        // would replay the previous frame's draw count — force compute so the
-        // downsample early-return clears the args to zero.
-        effectiveDownsampleMaxPoints > 0,
-      isGis,
-      ...viewingParams,
+      densityBandwidth: 20,
+      sources: layerViewingParams.sources,
+      layers: layerViewingParams.renderLayers,
+      isGis: isGis,
     });
+
     if (needsRender) {
-      // We can't tell from setProps whether the renderer chose the skip
-      // path — the next render() does. Approximate: any frame that wasn't
-      // configured to skip is a "full" frame.
-      const willCompute = !isInteracting || !hasInitialFrame;
-      if (willCompute) {
-        lastFullComputeAt = performance.now();
-        hasInitialFrame = true;
-      }
-      // Snapshot the viewport that this full render will reflect — the
-      // CSS-pan fast path needs it to compute the translate delta on
-      // the next mid-gesture frame.
       renderedViewport = {
         x: resolvedViewportState.x,
         y: resolvedViewportState.y,
         scale: resolvedViewportState.scale,
       };
-    }
-
-    if (needsRender) {
       setNeedsRender();
-    }
-
-    if (
-      (autoLabelEnabled !== false || labels != null) &&
-      needsUpdateLabels &&
-      renderer != null &&
-      data.x != null &&
-      data.x.length > 0 &&
-      defaultViewportState != null
-    ) {
-      needsUpdateLabels = false;
-      updateLabels(defaultViewportState);
     }
   });
 
-  async function render() {
-    _request = null;
+  // GPU backpressure: coalesce rapid viewport updates when a multi-million-point render is
+  // still draining on the GPU so command buffers never pile up and trip Metal's watchdog.
+  let _renderInFlight = false;
+  let _renderPending = false;
+  let _renderToken = 0;
+  let consecutiveDeviceLosses = 0;
+
+  $effect(() => {
+    if (renderer != null) {
+      _renderToken++;
+      _renderInFlight = false;
+      if (_renderPending) {
+        _renderPending = false;
+        setNeedsRender();
+      }
+    }
+  });
+
+  function render(bypassBackpressure = false) {
     if (!canvas || !renderer) {
       return;
     }
-    // Backpressure gate — see ``_renderInFlight`` declaration above for
-    // why this exists. Rapid pan-releases at 322 M would otherwise queue
-    // multi-second GPU pipelines back-to-back and freeze the tab.
-    if (_renderInFlight) {
+    if (!bypassBackpressure && _renderInFlight) {
       _renderPending = true;
       return;
     }
-    // Wait for any in-flight u32 → f32 unpack chain to land before
-    // submitting the draw. The chain is sequenced (X drain + destroy,
-    // then Y) to keep peak GPU residency bounded — without this await
-    // the post-data-load frame would race the unpack and read either
-    // a half-populated f32 destination (Y still empty zeros → all
-    // points collapse to the y-min line) or freshly allocated zero
-    // memory (whole scatter at the bbox corner). The promise is a
-    // no-op for steady-state pan/zoom where no packed buffers have changed.
-    const unpackPromise = renderer.unpackInFlight;
-    if (unpackPromise) {
-      const renderToken = _renderToken;
-      try {
-        await unpackPromise;
-      } catch (error) {
-        console.error("Could not prepare GPU coordinates:", error);
-        return;
-      }
-      // Renderer may have been recreated mid-await (device.lost path).
-      // The token bumps in the ``$effect(() => { ... })`` above; if it
-      // moved, drop this frame — a fresh render() will fire on the new
-      // renderer.
-      if (renderToken !== _renderToken || !renderer || !canvas) {
-        return;
-      }
+    // Setting the canvas size replaces its drawing buffer (even with the same size), so only set it when it changes.
+    if (canvas.width != renderer.props.width || canvas.height != renderer.props.height) {
+      canvas.width = renderer.props.width;
+      canvas.height = renderer.props.height;
     }
-    // Multiple callers can await the same unpack before either submits.
-    if (_renderInFlight) {
-      _renderPending = true;
-      return;
-    }
-    // Only assign width/height when they actually change. Per HTML spec,
-    // even same-value assignment resets the canvas bitmap, which on WebGPU
-    // invalidates the swap chain and causes a 1-frame blank at the moment
-    // of release.
-    if (canvas.width !== renderer.props.width) canvas.width = renderer.props.width;
-    if (canvas.height !== renderer.props.height) canvas.height = renderer.props.height;
     const cssW = `${renderer.props.width / pixelRatio}px`;
     const cssH = `${renderer.props.height / pixelRatio}px`;
     if (canvas.style.width !== cssW) canvas.style.width = cssW;
     if (canvas.style.height !== cssH) canvas.style.height = cssH;
+
     const localCanvas = canvas;
     const submittedRenderer = renderer;
     const dev = renderer.gpuDevice;
     const t0 = performance.now();
-    // Count must reflect whichever fill path is active. On the packed
-    // (u32-direct) path ``props.x`` is the empty sentinel and the real
-    // length lives on ``props.xPacked`` — without this, the
-    // first-frame flag and the perf log were silently disabled at
-    // 322 M scale.
-    const count = (renderer.props.xPacked?.length ?? 0) || (renderer.props.x?.length ?? 0);
+    const count = pointCount;
     const perfOn = isPerfEnabled();
-    if (perfOn && count > 1_000_000) {
-      const w: any = window as any;
-      if (!w.__atlasFirstBigRenderLogged) {
-        w.__atlasFirstBigRenderLogged = true;
-        console.log(`[atlas-stage] first-big-render-start ${t0.toFixed(0)} count=${count}`);
-      }
-    }
+
     try {
       renderer.render();
     } catch (error) {
@@ -742,6 +543,7 @@
       webGPUError = "Could not render the GPU frame. Reload this view if it does not recover.";
       return;
     }
+
     const gpuDone = waitForGPUQueue(dev);
     _renderInFlight = true;
     const myToken = ++_renderToken;
@@ -753,9 +555,7 @@
       if (myToken !== _renderToken) return;
       _renderInFlight = false;
       if (reason === "watchdog") {
-        console.warn(
-          "[atlas] render backpressure watchdog fired — onSubmittedWorkDone() did not settle in 300 s. Likely device.lost or GPU process hang; force-resetting so subsequent renders can proceed.",
-        );
+        console.warn("[atlas] render backpressure watchdog fired — force-resetting backpressure.");
       }
       if (_renderPending) {
         _renderPending = false;
@@ -763,37 +563,23 @@
       }
     };
     const watchdog = setTimeout(() => finish("watchdog"), 300_000);
-    // Always-on "first GPU frame on screen" signal. The viewer's
-    // ``EmbeddingAtlas`` column-chart discovery polls
-    // ``__atlasFirstBigRenderGpuLogged`` to decide when to mount the side
-    // panel — gating it on perf mode meant the panel only appeared with
-    // ``?perf=1`` (or after a 60 s safety net). One observer per render
-    // until the flag flips, then this branch is dead.
+
     gpuDone.then(
       () => {
         finish("drain");
         if (renderer !== submittedRenderer) return;
         if (count > 0) consecutiveDeviceLosses = 0;
-        if (count > 0 && !(window as any).__atlasFirstBigRenderGpuLogged) {
-          const w: any = window as any;
-          if (!w.__atlasFirstBigRenderGpuLogged) {
-            w.__atlasFirstBigRenderGpuLogged = true;
-            if (perfOn && count > 1_000_000) {
-              const dur = performance.now() - t0;
-              console.log(
-                `[atlas-stage] first-big-render-gpu-done ${performance.now().toFixed(0)} took=${dur.toFixed(0)}ms`,
-              );
-            }
-          }
+        if (count > 0 && typeof window !== "undefined" && !(window as any).__atlasFirstBigRenderGpuLogged) {
+          (window as any).__atlasFirstBigRenderGpuLogged = true;
         }
-        // Clear the old CSS-pan transform on the compositor frame that
-        // presents the completed draw, without clobbering a newer pan.
-        requestAnimationFrame(() => {
-          if (renderer === submittedRenderer && !isInteracting) {
-            localCanvas.style.transform = "";
-            bumpDbg("clearedViaGpuDone");
-          }
-        });
+        if (localCanvas.style.transform) {
+          requestAnimationFrame(() => {
+            if (renderer === submittedRenderer && !isInteracting) {
+              localCanvas.style.transform = "";
+              bumpDbg("clearedViaGpuDone");
+            }
+          });
+        }
       },
       (error) => {
         finish("rejected");
@@ -803,9 +589,11 @@
         }
       },
     );
+
     if (perfOn) {
       const dt = performance.now() - t0;
-      const cap = renderer.props.downsampleMaxPoints;
+      const primaryPoints = renderer.props.layers.find((l) => l.type == "points");
+      const cap = primaryPoints?.downsampleMaxPoints ?? null;
       const downsampled = cap != null && Number.isFinite(cap) && cap > 0 && count > cap;
       perfSetPointCount(count);
       const whenGpuDone = gpuDone.then(() => performance.now() - t0);
@@ -814,62 +602,33 @@
     bumpDbg("renderCalls");
   }
 
+  // Renders run in an animation frame. After a render the loop stays alive for one more frame: a change made
+  // from another requestAnimationFrame callback (e.g., an animated viewport) then renders in that same frame.
+  // Otherwise its request would only run in the next frame and, coalesced with the following change, the canvas
+  // would render every other frame and lag behind the SVG overlays (labels, highlights) drawn in the same frame.
   let _request: number | null = null;
-  // GPU backpressure. ``renderer.render()`` is fire-and-forget — the
-  // submit returns instantly, the GPU drains async. At 322 M points a
-  // single full pipeline (accumulate → blur → downsample → draw) takes
-  // ~3 s on Apple GPU. Without backpressure, two pan-releases inside
-  // 3 s queue ~6 s of GPU work; the macOS Metal command-buffer
-  // watchdog can kill long submits and the compositor (same GPU
-  // process) starves — Chrome's window goes unresponsive.
-  //
-  // We coalesce: while ``_renderInFlight`` is true, additional
-  // setNeedsRender / requestAnimationFrame fires only flag
-  // ``_renderPending``. When the in-flight pipeline drains via
-  // ``device.queue.onSubmittedWorkDone()``, we run **one** catch-up
-  // render against the latest viewport state. Net: at most one render
-  // queued at a time; rapid pan-releases collapse into a single
-  // post-drain frame.
-  //
-  // Resilience: ``onSubmittedWorkDone()`` does NOT resolve when the
-  // device is lost (Chromium/Dawn behavior). Without protection,
-  // ``_renderInFlight`` stays true forever, every later render goes
-  // pending, and the canvas stops updating. Three guards:
-  //   1. ``_renderToken`` — late callbacks from a dead device are
-  //      ignored (the token doesn't match anymore).
-  //   2. 300 s watchdog — force-reset if the Promise never settles.
-  //   3. ``$effect`` on ``renderer`` — when the device.lost handler
-  //      recreates the renderer, bump the token and clear the flags
-  //      so the new device starts with a clean slate.
-  let _renderInFlight = false;
-  let _renderPending = false;
-  let _renderToken = 0;
-  let consecutiveDeviceLosses = 0;
+  let _needsRender = false;
+  function renderFrame() {
+    _request = null;
+    if (!_needsRender) {
+      return;
+    }
+    _needsRender = false;
+    render();
+    _request = requestAnimationFrame(renderFrame);
+  }
+
   function setNeedsRender() {
+    _needsRender = true;
     if (_request == null) {
-      _request = requestAnimationFrame(render);
+      _request = requestAnimationFrame(renderFrame);
     }
   }
-  $effect(() => {
-    // Reset backpressure whenever the renderer reference changes
-    // (initial mount + post-device.lost recreation). Bumping the
-    // token invalidates any in-flight onSubmittedWorkDone callback
-    // bound to the previous device. Flushing ``_renderPending``
-    // ensures a queued frame from the old renderer turns into a
-    // fresh frame on the new one.
-    if (renderer != null) {
-      _renderToken++;
-      _renderInFlight = false;
-      if (_renderPending) {
-        _renderPending = false;
-        setNeedsRender();
-      }
-    }
-  });
 
   function setupWebGPURenderer(canvas: HTMLCanvasElement) {
     let disposed = false;
     let activeDevice: GPUDevice | null = null;
+    let activeContext: GPUCanvasContext | null = null;
     let generation = 0;
 
     function destroyDevice(device: GPUDevice | null) {
@@ -914,9 +673,8 @@
         destroyDevice(device);
         return;
       }
+      activeContext = context;
 
-      // Surface any WebGPU validation / shader errors that aren't captured by an
-      // explicit error scope, so failures don't manifest as a silently blank canvas.
       device.addEventListener("uncapturederror", (event) => {
         console.error("WebGPU uncaptured error:", (event as GPUUncapturedErrorEvent).error);
       });
@@ -973,6 +731,12 @@
       generation++;
       renderer?.destroy();
       renderer = null;
+      try {
+        activeContext?.unconfigure();
+      } catch {
+        // Ignore cleanup errors on already-lost contexts
+      }
+      activeContext = null;
       destroyDevice(activeDevice);
       activeDevice = null;
     };
@@ -996,10 +760,13 @@
         zoom: zoom,
       });
 
-      // Expose viewport state for E2E drift testing
+      // Expose viewport state for E2E drift testing and MCP geo tools
       if (typeof window !== "undefined") {
         (window as any).__geospatialAtlasViewport = { x, y, scale, width, height, isGis };
       }
+    } else if (isGis && resolvedViewportState && typeof window !== "undefined") {
+      const { x, y, scale } = resolvedViewportState;
+      (window as any).__geospatialAtlasViewport = { x, y, scale, width, height, isGis };
     }
   });
 
@@ -1023,13 +790,9 @@
           minZoom: 1,
           interactive: false,
           attributionControl: false,
-          // Needed so MCP `get_map_screenshot` (and any other toDataURL-
-          // based capture) includes the rendered basemap tiles. Without
-          // this, the WebGL drawing buffer is cleared after each frame
-          // and the screenshot shows only the overlay.
+          // Keep the WebGL drawing buffer intact so MCP get_map_screenshot includes basemap tiles.
           canvasContextAttributes: { preserveDrawingBuffer: true },
         });
-        // Expose map instance for E2E testing (no-op in production bundles via tree-shaking)
         if (typeof window !== "undefined") {
           (window as any).__geospatialAtlasMap = map;
         }
@@ -1047,14 +810,13 @@
       return;
     }
     const mountedCanvas = canvas;
-    // Setup WebGPU renderer
     const destroyRenderer = setupWebGPURenderer(canvas);
 
     // Override toDataURL. This is because we must submit the render commands before
     // calling toDataURL, to ensure the current image is populated with contents.
     let _toDataURL = canvas.toDataURL;
     canvas.toDataURL = (...args) => {
-      render();
+      render(true);
       return _toDataURL.apply(canvas, args);
     };
     return () => {
@@ -1065,8 +827,10 @@
 
   onDestroy(() => {
     endPan();
-    if (_request != null) cancelAnimationFrame(_request);
-    _request = null;
+    if (_request != null) {
+      cancelAnimationFrame(_request);
+      _request = null;
+    }
     _renderToken++;
     _renderInFlight = false;
     _renderPending = false;
@@ -1083,8 +847,6 @@
 
   function onWheel(e: WheelEvent) {
     e.preventDefault();
-    bumpInteraction();
-    bumpWheel();
     let { x, y } = localCoordinates(e);
     let scaler = Math.exp(-e.deltaY / 200);
     onZoom(scaler, { x, y });
@@ -1092,16 +854,10 @@
 
   function onZoom(scaler: number, position: Point) {
     let { x, y, scale } = resolvedViewportState;
+    cancelHover();
     setTooltip(null);
-    let maxScale: number;
-    let minScale: number;
-    if (isGis) {
-      maxScale = Infinity;
-      minScale = gisMinScale;
-    } else {
-      maxScale = (defaultViewportState?.scale ?? 1) * 1e2;
-      minScale = (defaultViewportState?.scale ?? 1) * 1e-2;
-    }
+    let maxScale = isGis ? Infinity : (defaultViewportState?.scale ?? 1) * 1e2;
+    let minScale = isGis ? gisMinScale : (defaultViewportState?.scale ?? 1) * 1e-2;
     let newScale = Math.min(maxScale, Math.max(minScale, scale * scaler));
     let rect = canvas!.getBoundingClientRect();
     let sz = Math.max(rect.width, rect.height);
@@ -1117,6 +873,7 @@
   }
 
   function onDrag(e1: CursorValue) {
+    cancelHover();
     setTooltip(null);
 
     let mode: "marquee" | "lasso" | "pan" = "pan";
@@ -1172,9 +929,8 @@
         let c0 = coordinateAtPoint(0, 0);
         let c1 = coordinateAtPoint(1, 1);
         let sx = c0.x - c1.x;
-        // In GIS mode, the y coordinate return by coordinateAtPoint is unprojected (latitude).
-        // However, the viewport state uses projected y coordinate (Mercator).
-        // Since the projection is isotropic, we can use the x scale (which is linear) to determine the y scale.
+        // In GIS mode, coordinateAtPoint returns unprojected latitude, while viewportState.y is
+        // Mercator-projected. Since Mercator is isotropic, derive sy from the linear x scale.
         let sy = isGis ? -sx : c0.y - c1.y;
         let x0 = resolvedViewportState.x;
         let y0 = resolvedViewportState.y;
@@ -1224,8 +980,14 @@
     }
   }
 
-  let onHoverThrottle = throttleTooltip(
-    async (pointer: CursorValue | null) => {
+  // Hover requests are tagged with the generation they were made in: a pan or zoom starts a new generation (see
+  // `cancelHover`), so a delayed or running hover query of the old position doesn't show a tooltip.
+  let hoverGeneration = 0;
+  let hoverThrottle = throttleTooltip(
+    async ({ pointer, generation }: { pointer: CursorValue | null; generation: number }) => {
+      if (generation != hoverGeneration) {
+        return;
+      }
       let position = pointer ? localCoordinates(pointer) : null;
       if (selection != null && selection.length == 1) {
         let cSelection = pointLocation(selection[0].x, selection[0].y);
@@ -1233,11 +995,23 @@
           setTooltip(selection[0]);
         }
       } else {
-        setTooltip(await selectionFromPoint(position));
+        let value = await selectionFromPoint(position);
+        if (generation == hoverGeneration) {
+          setTooltip(value);
+        }
       }
     },
     () => tooltip != null,
   );
+
+  function onHoverThrottle(pointer: CursorValue | null) {
+    hoverThrottle({ pointer, generation: hoverGeneration });
+  }
+
+  /** Drop the pending and running hover queries (when a pan or zoom starts). */
+  function cancelHover() {
+    hoverGeneration++;
+  }
 
   function onHover(e: CursorValue | null) {
     if (e != null) {
@@ -1268,11 +1042,11 @@
 
   async function generateClusters(
     renderer: EmbeddingRenderer,
+    snapshot: LabelSnapshot,
     bandwidth: number,
-    viewport: ViewportState,
     densityThreshold: number = 0.005,
   ): Promise<Cluster[]> {
-    let map = await renderer.densityMap(1000, 1000, bandwidth, viewport);
+    let map = await renderer.densityMap(snapshot, 1000, 1000, bandwidth, snapshot.viewport);
     let cs = await findClusters(map.data, map.width, map.height);
     let collectedClusters: Cluster[] = [];
     for (let idx = 0; idx < cs.length; idx++) {
@@ -1300,32 +1074,79 @@
     return collectedClusters.filter((x) => x.sumDensity / maxDensity > densityThreshold);
   }
 
-  async function generateLabels(viewport: ViewportState): Promise<Label[]> {
-    if (renderer == null || queryClusterLabels == null) {
-      return [];
+  // Label generations in progress, shared by layers with the same merge key. A generation is aborted when all the
+  // layers waiting for it cancel it.
+  let pendingLabelGenerations = new Map<
+    string,
+    { promise: Promise<LayerLabels>; controller: AbortController; waiting: number }
+  >();
+
+  function generateLabels(auto: AutoLabels, signal: AbortSignal): Promise<LayerLabels> {
+    let pending = pendingLabelGenerations.get(auto.mergeKey);
+    if (pending == null) {
+      let controller = new AbortController();
+      let entry = {
+        promise: generateLabelsUncached(auto, controller.signal).finally(() => {
+          if (pendingLabelGenerations.get(auto.mergeKey) === entry) {
+            pendingLabelGenerations.delete(auto.mergeKey);
+          }
+        }),
+        controller,
+        waiting: 0,
+      };
+      pending = entry;
+      pendingLabelGenerations.set(auto.mergeKey, entry);
     }
-
-    let cacheKey = await objectHash({
-      autoLabel: {
-        version: 3,
-        identifier: cacheIdentifier,
-        viewport,
-        stopWords: config?.autoLabelStopWords,
-        densityThreshold: config?.autoLabelDensityThreshold,
+    let entry = pending;
+    entry.waiting++;
+    signal.addEventListener(
+      "abort",
+      () => {
+        entry.waiting--;
+        if (entry.waiting == 0) {
+          entry.controller.abort();
+          // A new request with the same key starts a new generation.
+          if (pendingLabelGenerations.get(auto.mergeKey) === entry) {
+            pendingLabelGenerations.delete(auto.mergeKey);
+          }
+        }
       },
-    });
+      { once: true },
+    );
+    return entry.promise;
+  }
 
-    if (cache != null) {
-      let cached = await cache.get(cacheKey);
-      if (cached != null) {
+  /** Generate automatic labels: from the persistent cache if they're there (without loading the data), otherwise
+   *  from a snapshot of the data (density maps, clusters, and the labels of the clusters). */
+  async function generateLabelsUncached(auto: AutoLabels, signal: AbortSignal): Promise<LayerLabels> {
+    let densityThreshold = auto.densityThreshold ?? config?.autoLabelDensityThreshold ?? null;
+    let cacheKey =
+      auto.persistKey != null && cache != null
+        ? await objectHash({ autoLabels: { version: 5, key: auto.persistKey, densityThreshold } })
+        : null;
+    if (cacheKey != null) {
+      let cached = await cache!.get(cacheKey);
+      if (cached != null && Array.isArray(cached.labels) && cached.viewport != null) {
         return cached;
       }
     }
 
-    let newClusters = await generateClusters(renderer, 10, viewport, config?.autoLabelDensityThreshold ?? 0.005);
-    newClusters = newClusters.concat(await generateClusters(renderer, 5, viewport));
+    signal.throwIfAborted();
+    let snapshot = await auto.loadSnapshot();
+    signal.throwIfAborted();
+    let currentRenderer = renderer;
+    if (snapshot.x.length == 0 || currentRenderer == null) {
+      return { labels: [], viewport: snapshot.viewport };
+    }
+    let newClusters = await generateClusters(currentRenderer, snapshot, 10, densityThreshold ?? 0.005);
+    newClusters = newClusters.concat(await generateClusters(currentRenderer, snapshot, 5));
 
-    let labels = await queryClusterLabels(newClusters.map((x) => x.rects));
+    signal.throwIfAborted();
+    let labels = await auto.queryClusterLabels(
+      newClusters.map((x) => x.rects),
+      snapshot,
+      signal,
+    );
     for (let i = 0; i < newClusters.length; i++) {
       let label = labels[i];
       newClusters[i].content = label;
@@ -1337,42 +1158,168 @@
       }
     }
 
-    let result: Label[] = newClusters
-      .filter((x) => x.content != null && (typeof x.content !== "string" || x.content.length > 0))
-      .map((x) => ({
-        x: x.x,
-        y: x.y,
-        content: x.content!,
-        priority: x.sumDensity,
-        level: x.bandwidth == 10 ? 0 : 1,
-      }));
-
-    if (cache != null) {
-      await cache.set(cacheKey, result);
+    let result: LayerLabels = {
+      labels: newClusters
+        .filter((x) => x.content != null && (typeof x.content !== "string" || x.content.length > 0))
+        .map((x) => ({
+          x: x.x,
+          y: x.y,
+          content: x.content!,
+          priority: x.sumDensity,
+          level: x.bandwidth == 10 ? 0 : 1,
+        })),
+      viewport: snapshot.viewport,
+    };
+    if (cacheKey != null) {
+      await cache!.set(cacheKey, result);
     }
-
     return result;
   }
 
-  async function updateLabels(viewport: ViewportState) {
-    let vp = new Viewport(viewport, 1000, 1000);
-    if (renderer == null) {
-      return;
+  /** The labels of each labels layer (reported with onLayerValues), by layer key. */
+  let labelResults: Record<string, Label[] | null> = $state.raw({});
+  let labelLayoutGeneration = 0;
+
+  const labelLayers = new LabelLayers({
+    generate: generateLabels,
+    onChange: () => layoutAllLabels(),
+    onGenerating: (count) => {
+      labelsGeneratingCount = count;
+    },
+    onError: (error) => console.error("Error while generating labels", error),
+  });
+  onDestroy(() => labelLayers.destroy());
+
+  $effect.pre(() => {
+    let layersWithLabels = layers.filter((l): l is ResolvedLabelsLayer => l.type == "labels");
+    // Wait for the renderer (to generate labels) and the default viewport (to lay out static labels).
+    if (renderer != null && defaultViewportState != null) {
+      untrack(() => labelLayers.sync(layersWithLabels));
     }
-    if (labels != null) {
-      clusterLabels = await layoutLabels(vp.scale(), labels, resolvedTheme.fontFamily);
-    } else {
-      statusMessage = "Generating labels...";
-      try {
-        let result = await generateLabels(viewport);
-        clusterLabels = await layoutLabels(vp.scale(), result, resolvedTheme.fontFamily);
-      } catch (e) {
-        console.error("Error while generating labels", e);
-      } finally {
-        statusMessage = null;
+  });
+
+  // The font of the last label layout: the labels are laid out again (with the new text sizes) when it changes, or when
+  // web fonts load.
+  let layoutFontFamily: string | null = null;
+  $effect(() => {
+    let fontFamily = resolvedTheme.fontFamily;
+    untrack(() => {
+      if (layoutFontFamily != null && fontFamily != layoutFontFamily) {
+        layoutAllLabels();
+      }
+    });
+  });
+
+  /** Lay out labels from all labels layers together so that labels from different layers don't overlap.
+   *  Called whenever the labels of any layer change. */
+  async function layoutAllLabels() {
+    let results = labelLayers.results();
+    labelResults = Object.fromEntries(results.map(({ key, labels }) => [key, labels?.labels ?? null]));
+    let generation = ++labelLayoutGeneration;
+    let mainViewport = untrack(() => defaultViewportState ?? resolvedViewportState);
+    let scaleOf = (viewport: ViewportState) => new Viewport(viewport, 1000, 1000).scale();
+    // Each layer's labels are a group: their zoom ranges come from their own levels, relative to the scale they
+    // were generated at (static labels: the main viewport), so layers don't change each other's zoom behavior.
+    let groups: LabelGroup[] = [];
+    let labelLayerKeys: string[] = [];
+    for (let { key, labels } of results) {
+      if (labels == null || labels.labels.length == 0) {
+        continue;
+      }
+      groups.push({ labels: labels.labels, normalScale: scaleOf(labels.viewport ?? mainViewport) });
+      for (let _ of labels.labels) {
+        labelLayerKeys.push(key);
       }
     }
+    let fontFamily = resolvedTheme.fontFamily;
+    layoutFontFamily = fontFamily;
+    let result: LabelWithPlacement[];
+    try {
+      result = await layoutLabels(groups, fontFamily);
+    } catch (error) {
+      if (generation == labelLayoutGeneration) {
+        console.error("Could not lay out the labels", error);
+      }
+      return;
+    }
+    if (generation != labelLayoutGeneration) {
+      return;
+    }
+    clusterLabels = result.map((label, i) => ({ ...label, layer: labelLayerKeys[i] }));
   }
+
+  let labelOpacity = $derived(
+    Object.fromEntries(
+      layers.filter((l) => l.type == "labels").map((l) => [l.key, l.opacity ?? resolvedTheme.clusterLabelOpacity]),
+    ),
+  );
+
+  // Draw the cluster labels when they or the view change.
+  $effect(() => {
+    labelRedraws;
+    if (labelCanvas == null) {
+      return;
+    }
+    drawClusterLabels(
+      labelCanvas,
+      clusterLabels,
+      pointLocation,
+      resolvedViewport.scale(),
+      labelOpacity,
+      resolvedTheme,
+      width,
+      height,
+      $devicePixelRatio,
+      () => labelRedraws++,
+    );
+  });
+  $effect(() =>
+    onFontsLoaded(() => {
+      labelRedraws++;
+      if (layoutFontFamily != null) {
+        layoutAllLabels();
+      }
+    }),
+  );
+
+  let layerValues: LayerValues[] = $derived(
+    layers.flatMap((layer): LayerValues[] => {
+      if (layer.type == "labels") {
+        let labels = labelResults[layer.key] ?? null;
+        return [{ type: "labels", id: layer.id, opacity: labelOpacity[layer.key], labels: labels }];
+      }
+      let values = layerViewingParams.values[layer.key];
+      return values != null ? [values] : [];
+    }),
+  );
+
+  function shallowEquals(a: Record<string, any>, b: Record<string, any>): boolean {
+    let keys = Object.keys(a);
+    return keys.length == Object.keys(b).length && keys.every((k) => a[k] === b[k]);
+  }
+
+  // Unchanged entries keep their identity, so consumers can compare entries (and labels) by reference:
+  // the values change continuously while zooming, but labels change rarely.
+  let lastLayerValues: LayerValues[] | null = null;
+  $effect(() => {
+    let values = layerValues;
+    if (onLayerValues == null) {
+      return;
+    }
+    let changed = lastLayerValues == null || values.length != lastLayerValues.length;
+    let result = values.map((value, i) => {
+      let last = lastLayerValues?.[i];
+      if (last != null && shallowEquals(value, last)) {
+        return last;
+      }
+      changed = true;
+      return value;
+    });
+    if (changed) {
+      lastLayerValues = result;
+      onLayerValues(result);
+    }
+  });
 
   class DefaultTooltipRenderer {
     content: HTMLElement;
@@ -1430,7 +1377,15 @@
     style:z-index="1"
     style:pointer-events="none"
   ></canvas>
-  <div style:width="{width}px" style:height="{height}px" style:position="absolute" style:top="0" style:left="0">
+  <div
+    style:width="{width}px"
+    style:height="{height}px"
+    style:position="absolute"
+    style:top="0"
+    style:left="0"
+    style:z-index="2"
+    style:pointer-events="none"
+  >
     {#if customOverlay}
       {@const action = customComponentAction(customOverlay)}
       {@const proxy = { location: pointLocation, width: width, height: height }}
@@ -1439,19 +1394,16 @@
       {/key}
     {/if}
   </div>
+  <!-- The tooltip and selected points, under the labels -->
   <svg
     width={width}
     height={height}
     style:position="absolute"
     style:left="0"
     style:top="0"
+    style:z-index="2"
+    style:pointer-events="none"
     role="none"
-    onwheel={onWheel}
-    use:interactionHandler={{
-      click: onClick,
-      drag: onDrag,
-      hover: onHover,
-    }}
   >
     <!-- Tooltip point -->
     {#if tooltip != null && renderer != null}
@@ -1486,58 +1438,33 @@
         {/if}
       {/each}
     {/if}
-    <!-- Cluster labels -->
-    {#if showClusterLabels}
-      <g>
-        {#each clusterLabels as label}
-          {@const location = pointLocation(label.coordinate.x, label.coordinate.y)}
-          {@const scale = resolvedViewport.scale()}
-          {@const isVisible =
-            label.placement != null && label.placement.minScale <= scale && scale <= label.placement.maxScale}
-          <g transform="translate({location.x},{location.y})">
-            {#if isVisible}
-              {#if typeof label.content !== "string"}
-                <image
-                  href={label.content.image}
-                  x={-label.content.width / 2}
-                  y={-label.content.height / 2}
-                  width={label.content.width}
-                  height={label.content.height}
-                  style:user-select="none"
-                  style:-webkit-user-select="none"
-                  style:opacity={resolvedTheme.clusterLabelOpacity}
-                />
-              {:else}
-                {@const rows = label.content.split("\n")}
-                <g>
-                  {#each rows as row, index}
-                    <text
-                      style:paint-order="stroke"
-                      style:stroke-width="4"
-                      style:stroke-linejoin="round"
-                      style:stroke-linecap="round"
-                      style:text-anchor="middle"
-                      style:fill={resolvedTheme.clusterLabelColor}
-                      style:stroke={resolvedTheme.clusterLabelOutlineColor}
-                      style:opacity={resolvedTheme.clusterLabelOpacity}
-                      style:user-select="none"
-                      style:-webkit-user-select="none"
-                      style:font-family={resolvedTheme.fontFamily}
-                      x={0}
-                      y={(index - (rows.length - 1) / 2) * label.fontSize}
-                      font-size={label.fontSize}
-                      dominant-baseline="middle"
-                    >
-                      {row}
-                    </text>
-                  {/each}
-                </g>
-              {/if}
-            {/if}
-          </g>
-        {/each}
-      </g>
-    {/if}
+  </svg>
+  <!-- Cluster labels, drawn in a canvas (see drawClusterLabels) -->
+  <canvas
+    bind:this={labelCanvas}
+    style:position="absolute"
+    style:top="0"
+    style:left="0"
+    style:width="{width}px"
+    style:height="{height}px"
+    style:z-index="2"
+    style:pointer-events="none"
+  ></canvas>
+  <svg
+    width={width}
+    height={height}
+    style:position="absolute"
+    style:left="0"
+    style:top="0"
+    style:z-index="2"
+    role="none"
+    onwheel={onWheel}
+    use:interactionHandler={{
+      click: onClick,
+      drag: onDrag,
+      hover: onHover,
+    }}
+  >
     <!-- Range selection interaction and display -->
     {#if rangeSelection != null && renderer != null}
       {#if rangeSelection instanceof Array}
@@ -1575,7 +1502,8 @@
       resolvedTheme={resolvedTheme}
       statusMessage={statusMessage ?? webGPUError}
       distancePerPoint={1 / (pointLocation(1, 0).x - pointLocation(0, 0).x)}
-      pointCount={data.x.length}
+      pointCount={pointCount}
+      pixelRatio={$devicePixelRatio}
       selectionMode={selectionMode}
       onSelectionMode={(v) => (selectionMode = v)}
       basemapAttribution={basemapAttribution}

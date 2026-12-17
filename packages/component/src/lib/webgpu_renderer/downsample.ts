@@ -2,158 +2,115 @@
 
 import type { Dataflow, DataflowNode } from "@embedding-atlas/utils";
 
-import type { DataBuffers } from "./renderer.js";
-import { gpuBuffer } from "./utils.js";
-import { downsamplePipelineConstants, resolveWgConfig } from "./wg_config.js";
-
-// Workgroup + dispatch stride come from the runtime WgConfig; the
-// dispatch grid is (workgroups_x, y) where workgroups_x = stride /
-// wg_size, matching the shader's `id.y * DOWNSAMPLE_STRIDE + id.x`.
-function computeDispatch(count: number, wgSize: number, stride: number): [number, number] {
-  const workgroupsX = Math.max(1, Math.floor(stride / wgSize));
-  const totalWorkgroups = Math.ceil(count / wgSize);
-  if (totalWorkgroups <= workgroupsX) {
-    return [totalWorkgroups, 1];
-  }
-  const y = Math.ceil(count / stride);
-  return [workgroupsX, y];
-}
+import type { BindGroups } from "./bind_groups.js";
+import { POINT_CHUNK } from "./draw_points.js";
+import { dispatch2D, gpuBuffer } from "./utils.js";
 
 export interface DownsampleResources {
   uniformBuffer: DataflowNode<GPUBuffer>;
   countersBuffer: DataflowNode<GPUBuffer>;
-  pointDataBuffer: DataflowNode<GPUBuffer>;
-  // Compaction outputs — populated by the compact_accepted compute pass and
-  // consumed by the indirect-draw vertex pipeline.
-  compactIndicesBuffer: DataflowNode<GPUBuffer>;
-  indirectArgsBuffer: DataflowNode<GPUBuffer>;
-  // Group 3: for compute shaders (read_write access)
+  pointIndexBuffer: DataflowNode<GPUBuffer>;
+  /** Group 3 of the compute passes: the uniforms, the counters and the accepted point indices (read-write). */
   bindGroupLayout: DataflowNode<GPUBindGroupLayout>;
   bindGroup: DataflowNode<GPUBindGroup>;
-  // Group 2 in indexed draw pipeline: for vertex shader (read-only access to index buffer)
+  /** Group 2 of the downsampled draw: the accepted point indices and the counters (read-only). */
   vertexBindGroupLayout: DataflowNode<GPUBindGroupLayout>;
   vertexBindGroup: DataflowNode<GPUBindGroup>;
-  // Group 2 in compacted draw pipeline: vertex reads compact_indices_read.
-  compactedVertexBindGroupLayout: DataflowNode<GPUBindGroupLayout>;
-  compactedVertexBindGroup: DataflowNode<GPUBindGroup>;
+}
+
+/** The initial counters: the indexed indirect draw of chunks of POINT_CHUNK points (no chunks yet), and the
+ *  COUNTER_* values (see program.wgsl). */
+function initialCounters() {
+  return new Uint32Array([POINT_CHUNK * 6, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 export interface DownsampleConfig {
   maxPoints: number;
   densityWeight: number;
-  frameSeed: number;
+  /** The number of 4-category groups of the density. */
+  densityGroupCount: number;
+}
+
+export interface DownsampleCommands {
+  /** Append the points whose footprint overlaps the framebuffer to the accepted points (no downsampling). */
+  cull: (encoder: GPUCommandEncoder) => void;
+  /** Accept the visible points, sampled with a probability based on their density if there are more than
+   *  `maxPoints`. */
+  downsample: (encoder: GPUCommandEncoder, config: DownsampleConfig) => void;
 }
 
 export function makeDownsampleResources(
   df: Dataflow,
   device: DataflowNode<GPUDevice>,
   count: DataflowNode<number>,
-  downsampleMaxPoints: DataflowNode<number | null>,
 ): DownsampleResources {
-  // Uniform buffer for downsample uniforms (16 bytes: render_limit, frame_seed, density_weight, padding)
+  // DownsampleUniforms in program.wgsl (render_limit, density_weight, density_group_count).
   const uniformBuffer = df.statefulDerive(
     [device, df.value(16), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST],
     gpuBuffer,
   );
 
-  // Counters buffer: [visible_count, max_density_fixed] = 8 bytes, pad to 16
+  // The indexed indirect draw arguments, then the COUNTER_* values (see downsample_counters in program.wgsl).
   const countersBuffer = df.statefulDerive(
-    [device, df.value(16), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST],
+    [device, df.value(32), GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST],
     gpuBuffer,
   );
 
-  // Per-point buffers (4 bytes per point), for point_data in the shader
+  // The indices of the accepted points (4 bytes per point).
   const pointBufferSize = df.derive([count], (c) => Math.max(4, c * 4));
-  const pointDataBuffer = df.statefulDerive([device, pointBufferSize, GPUBufferUsage.STORAGE], gpuBuffer);
+  const pointIndexBuffer = df.statefulDerive([device, pointBufferSize, GPUBufferUsage.STORAGE], gpuBuffer);
 
-  // Compaction targets. compact_indices is sized for the maximum acceptable
-  // points so the over-accept guard in the shader cannot overflow it.
-  // indirect_args is the 16-byte drawIndirect descriptor; we re-zero
-  // instanceCount each frame and the compact_accepted shader fills it.
-  const compactBufferSize = df.derive([count, downsampleMaxPoints], (c, m) => Math.max(4, Math.min(c, m ?? c) * 4));
-  const compactIndicesBuffer = df.statefulDerive([device, compactBufferSize, GPUBufferUsage.STORAGE], gpuBuffer);
-  const indirectArgsBuffer = df.statefulDerive(
-    [device, df.value(16), GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST],
-    gpuBuffer,
-  );
-
-  // Bind group layout for group 3 (compute shaders - read_write access)
-  // Adds bindings 3 (compact_indices) and 4 (indirect_args) to host the
-  // compaction outputs for compact_accepted. viewport_cull / density_sample
-  // also bind this layout but never touch the new bindings, so the extra
-  // entries are inert for them.
+  const { COMPUTE, VERTEX } = GPUShaderStage;
   const bindGroupLayout = df.derive([device], (device) =>
     device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }, // counters
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }, // point_data
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }, // compact_indices
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }, // indirect_args
+        { binding: 0, visibility: COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: COMPUTE, buffer: { type: "storage" } }, // downsample_counters
+        { binding: 2, visibility: COMPUTE, buffer: { type: "storage" } }, // point_indices
       ],
     }),
   );
-
-  // Bind group for group 3 (compute)
   const bindGroup = df.derive(
-    [device, bindGroupLayout, uniformBuffer, countersBuffer, pointDataBuffer, compactIndicesBuffer, indirectArgsBuffer],
-    (device, layout, uniform, counters, pointData, compact, indirect) =>
+    [device, bindGroupLayout, uniformBuffer, countersBuffer, pointIndexBuffer],
+    (device, layout, uniform, counters, pointIndices) =>
       device.createBindGroup({
         layout,
         entries: [
           { binding: 0, resource: { buffer: uniform } },
           { binding: 1, resource: { buffer: counters } },
-          { binding: 2, resource: { buffer: pointData } },
-          { binding: 3, resource: { buffer: compact } },
-          { binding: 4, resource: { buffer: indirect } },
+          { binding: 2, resource: { buffer: pointIndices } },
         ],
       }),
   );
 
-  // Bind group layout for indexed draw pipeline group 2 (vertex shader - read-only access to index buffer)
   const vertexBindGroupLayout = df.derive([device], (device) =>
     device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }],
+      entries: [
+        { binding: 0, visibility: VERTEX, buffer: { type: "read-only-storage" } }, // point_indices_read
+        { binding: 1, visibility: VERTEX, buffer: { type: "read-only-storage" } }, // accepted_count_read
+      ],
     }),
   );
-
-  // Bind group for indexed draw pipeline group 2 (vertex)
-  const vertexBindGroup = df.derive([device, vertexBindGroupLayout, pointDataBuffer], (device, layout, buffer) =>
-    device.createBindGroup({
-      layout,
-      entries: [{ binding: 0, resource: { buffer: buffer } }],
-    }),
-  );
-
-  // Compacted draw pipeline group 2: a single read-only binding (binding 1) for
-  // compact_indices_read. Distinct from vertexBindGroupLayout so the two draw
-  // paths can coexist with their own pipeline layouts.
-  const compactedVertexBindGroupLayout = df.derive([device], (device) =>
-    device.createBindGroupLayout({
-      entries: [{ binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }],
-    }),
-  );
-  const compactedVertexBindGroup = df.derive(
-    [device, compactedVertexBindGroupLayout, compactIndicesBuffer],
-    (device, layout, buffer) =>
+  const vertexBindGroup = df.derive(
+    [device, vertexBindGroupLayout, pointIndexBuffer, countersBuffer],
+    (device, layout, pointIndices, counters) =>
       device.createBindGroup({
         layout,
-        entries: [{ binding: 1, resource: { buffer } }],
+        entries: [
+          { binding: 0, resource: { buffer: pointIndices } },
+          { binding: 1, resource: { buffer: counters } },
+        ],
       }),
   );
 
   return {
     uniformBuffer,
     countersBuffer,
-    pointDataBuffer,
-    compactIndicesBuffer,
-    indirectArgsBuffer,
+    pointIndexBuffer,
     bindGroupLayout,
     bindGroup,
     vertexBindGroupLayout,
     vertexBindGroup,
-    compactedVertexBindGroupLayout,
-    compactedVertexBindGroup,
   };
 }
 
@@ -161,192 +118,85 @@ export function makeDownsampleCommand(
   df: Dataflow,
   device: DataflowNode<GPUDevice>,
   module: DataflowNode<GPUShaderModule>,
-  group0Layout: DataflowNode<GPUBindGroupLayout>,
-  group1Layout: DataflowNode<GPUBindGroupLayout>,
-  blurBuffer: DataflowNode<GPUBuffer>, // Direct reference to blur_buffer for density lookup
-  group0: DataflowNode<GPUBindGroup>,
-  group1: DataflowNode<GPUBindGroup>,
-  downsampleResources: DownsampleResources,
-  dataBuffers: DataBuffers,
-): DataflowNode<(config: DownsampleConfig) => void> {
-  // Create a minimal bind group layout for blur_buffer (just 1 storage buffer)
-  // This keeps viewport_cull under the 8 storage buffer limit:
-  // group1 (3) + blurOnly (1) + group3 (4) = 8
-  // Note: Must match shader declaration which uses read_write (even though we only read)
-  const blurOnlyLayout = df.derive([device], (device) =>
+  bindGroups: BindGroups,
+  /** A density (vec4<f16> per cell, see program.wgsl), for the density of each point. */
+  densityBuffer: DataflowNode<GPUBuffer>,
+  resources: DownsampleResources,
+  count: DataflowNode<number>,
+): DataflowNode<DownsampleCommands> {
+  // Group 2: the density (density_buffer_read, binding 1). This keeps the passes under the limit of 8 storage buffers
+  // per stage: group 1 (3) + the density (1) + group 3 (2).
+  const densityLayout = df.derive([device], (device) =>
     device.createBindGroupLayout({
-      entries: [{ binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }],
+      entries: [{ binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } }],
     }),
   );
-
-  const blurOnlyBindGroup = df.derive([device, blurOnlyLayout, blurBuffer], (device, layout, buffer) =>
-    device.createBindGroup({
-      layout,
-      entries: [{ binding: 1, resource: { buffer } }],
-    }),
+  const densityBindGroup = df.derive([device, densityLayout, densityBuffer], (device, layout, buffer) =>
+    device.createBindGroup({ layout, entries: [{ binding: 1, resource: { buffer } }] }),
   );
 
-  // Create empty layouts for unused group 2 in density_sample pipeline
-  const emptyLayout = df.derive([device], (device) => device.createBindGroupLayout({ entries: [] }));
-  const emptyBindGroup = df.derive([device, emptyLayout], (device, layout) =>
-    device.createBindGroup({ layout, entries: [] }),
-  );
-
-  const wgConfig = resolveWgConfig();
-  const dsConstants = downsamplePipelineConstants(wgConfig);
-
-  // viewport_cull needs blur_buffer for density lookup
-  // Pipeline layout: [group0, group1, blurOnly, group3] to match @group(3) for downsample buffers
-  const viewportCullPipeline = df.derive(
-    [device, module, group0Layout, group1Layout, blurOnlyLayout, downsampleResources.bindGroupLayout],
-    (device, module, group0, group1, group2, group3) =>
-      device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [group0, group1, group2, group3] }),
-        compute: { module, entryPoint: "downsample_viewport_cull", constants: dsConstants },
-      }),
-  );
-
-  // Other passes don't need blur_buffer - they work with point_data which was already computed
-  // Pipeline layout: [group0, group1, empty, group3] to match @group() numbers
-  const densitySamplePipeline = df.derive(
-    [device, module, group0Layout, group1Layout, emptyLayout, downsampleResources.bindGroupLayout],
-    (device, module, group0, group1, empty, group3) =>
-      device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [group0, group1, empty, group3] }),
-        compute: { module, entryPoint: "downsample_density_sample", constants: dsConstants },
-      }),
-  );
-
-  // compact_accepted reads point_data and writes to compact_indices + indirect_args.
-  // No blur_buffer or x/y/category data needed.
-  const compactPipeline = df.derive(
-    [device, module, group0Layout, group1Layout, emptyLayout, downsampleResources.bindGroupLayout],
-    (device, module, group0, group1, empty, group3) =>
-      device.createComputePipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [group0, group1, empty, group3] }),
-        compute: { module, entryPoint: "compact_accepted", constants: dsConstants },
-      }),
+  const pipelines = df.derive(
+    [device, module, bindGroups.layouts, densityLayout, resources.bindGroupLayout],
+    (device, module, layouts, densityLayout, group3Layout) => {
+      let layout = device.createPipelineLayout({
+        bindGroupLayouts: [layouts.group0, layouts.group1, densityLayout, group3Layout],
+      });
+      let pipeline = (entryPoint: string) => device.createComputePipeline({ layout, compute: { module, entryPoint } });
+      return {
+        cull: pipeline("points_cull"),
+        // Pass 1 of downsampling: count the visible points and find their max density.
+        viewportCull: pipeline("downsample_viewport_cull"),
+        // Pass 2: accept points (with a probability based on their density) and append them to point_indices.
+        densitySample: pipeline("downsample_density_sample"),
+      };
+    },
   );
 
   return df.derive(
     [
       device,
-      viewportCullPipeline,
-      densitySamplePipeline,
-      compactPipeline,
-      group0,
-      group1,
-      blurOnlyBindGroup,
-      emptyBindGroup,
-      downsampleResources.bindGroup,
-      downsampleResources.uniformBuffer,
-      downsampleResources.countersBuffer,
-      downsampleResources.indirectArgsBuffer,
-      dataBuffers.count,
-    ],
-    (
-      device,
-      viewportCullPipeline,
-      densitySamplePipeline,
-      compactPipeline,
-      group0,
-      group1,
-      blurOnlyGroup,
-      emptyGroup,
-      group3,
-      uniformBuffer,
-      countersBuffer,
-      indirectArgsBuffer,
+      pipelines,
+      bindGroups.group0,
+      bindGroups.group1,
+      densityBindGroup,
+      resources.bindGroup,
+      resources.uniformBuffer,
+      resources.countersBuffer,
       count,
-    ) =>
-      (config) => {
-        // Reset indirect args first so every early-exit path (count=0,
-        // maxPoints=0) still clears the draw count.
-        const initIndirect = new Uint32Array([4, 0, 0, 0]);
-        device.queue.writeBuffer(indirectArgsBuffer, 0, initIndirect);
-
-        if (count === 0 || config.maxPoints <= 0) {
-          return 0;
-        }
-
-        const [workgroupsX, workgroupsY] = computeDispatch(count, wgConfig.downsampleCull, wgConfig.downsampleStride);
-
-        // Chunked dispatch: each compute pass is split into K
-        // command-buffer-sized chunks of (workgroupsX, ~workgroupsY/K)
-        // each. K is sized so each chunk dispatches roughly
-        // ``CHUNK_TARGET_THREADS`` (currently 64M) — well under Metal's
-        // 5 s wall-clock MTLCommandBuffer watchdog regardless of N.
-        //
-        // Why not one cmd-buffer per pass: at 322 M total points (eubucco)
-        // a single viewport_cull pass alone exceeded 5 s and tripped
-        // ``kIOGPUCommandBufferCallbackErrorTimeout``. The poison
-        // cascade of ``kIOGPUCommandBufferCallbackErrorSubmissionsIgnored``
-        // then killed the renderer. Workgroup-local atomic reduction
-        // (see program.wgsl ``wg_cull_visible``) collapsed the global
-        // atomic hotspot but per-thread compute + memory bandwidth
-        // were still O(N), so the watchdog still fired at world-zoom
-        // (~322 M visible).
-        //
-        // The shader honours ``downsample_uniforms.chunk_offset_y`` —
-        // each thread's effective index becomes
-        // ``(id.y + chunk_offset_y) * DOWNSAMPLE_STRIDE + id.x``.
-        // Re-writing the uniform between submits is properly sequenced
-        // by the WebGPU queue (``writeBuffer`` is queued and runs in
-        // submission order with respect to the cmd buffers it
-        // sandwiches).
-        const CHUNK_TARGET_THREADS = 16_000_000;
-        const threadsPerWorkgroupY = workgroupsX * wgConfig.downsampleCull;
-        const targetWorkgroupsPerChunk = Math.max(1, Math.floor(CHUNK_TARGET_THREADS / threadsPerWorkgroupY));
-        const numChunks = Math.max(1, Math.ceil(workgroupsY / targetWorkgroupsPerChunk));
-        const chunkSizeY = Math.ceil(workgroupsY / numChunks);
-
-        const writeUniform = (chunkOffsetY: number) => {
-          const uniformData = new ArrayBuffer(16);
-          const uniformView = new DataView(uniformData);
-          uniformView.setUint32(0, config.maxPoints, true);
-          uniformView.setUint32(4, config.frameSeed, true);
-          uniformView.setFloat32(8, config.densityWeight, true);
-          uniformView.setUint32(12, chunkOffsetY, true);
-          device.queue.writeBuffer(uniformBuffer, 0, uniformData);
-        };
-
-        const dispatchPass = (pipeline: GPUComputePipeline, group2: GPUBindGroup, isFirstSubmit: boolean) => {
-          for (let chunk = 0; chunk < numChunks; chunk++) {
-            const offsetY = chunk * chunkSizeY;
-            const remaining = Math.min(chunkSizeY, workgroupsY - offsetY);
-            if (remaining <= 0) break;
-
-            writeUniform(offsetY);
-            const enc = device.createCommandEncoder();
-            // Counter reset must land in the FIRST cmd buffer of the
-            // FIRST pass (viewport_cull) — every subsequent pass reads
-            // the totals; chunked viewport_cull shares a single visible
-            // count across all its chunks because they all atomicAdd
-            // into the same counter.
-            if (isFirstSubmit && chunk === 0) {
-              enc.clearBuffer(countersBuffer);
-            }
-            const pass = enc.beginComputePass();
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, group0);
-            pass.setBindGroup(1, group1);
-            pass.setBindGroup(2, group2);
-            pass.setBindGroup(3, group3);
-            pass.dispatchWorkgroups(workgroupsX, remaining);
-            pass.end();
-            device.queue.submit([enc.finish()]);
+    ],
+    (device, pipelines, group0, group1, densityGroup, group3, uniformBuffer, countersBuffer, count) => {
+      let run = (encoder: GPUCommandEncoder, pipeline: GPUComputePipeline) => {
+        let pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, group0);
+        pass.setBindGroup(1, group1);
+        pass.setBindGroup(2, densityGroup);
+        pass.setBindGroup(3, group3);
+        pass.dispatchWorkgroups(...dispatch2D(count));
+        pass.end();
+      };
+      return {
+        cull: (encoder) => {
+          // Reset the counters (and the indirect draw arguments: no chunks).
+          device.queue.writeBuffer(countersBuffer, 0, initialCounters());
+          if (count > 0) {
+            run(encoder, pipelines.cull);
           }
-        };
-
-        if (!(globalThis as any).__atlasDownsampleDiagLogged) {
-          (globalThis as any).__atlasDownsampleDiagLogged = true;
-          console.log(
-            `[atlas-downsample-diag] count=${count} workgroupsX=${workgroupsX} workgroupsY=${workgroupsY} chunkSizeY=${chunkSizeY} numChunks=${numChunks} (${numChunks * 3} cmd-bufs total)`,
-          );
-        }
-        dispatchPass(viewportCullPipeline, blurOnlyGroup, true);
-        dispatchPass(densitySamplePipeline, emptyGroup, false);
-        dispatchPass(compactPipeline, emptyGroup, false);
-      },
+        },
+        downsample: (encoder, config) => {
+          device.queue.writeBuffer(countersBuffer, 0, initialCounters());
+          if (count == 0 || config.maxPoints <= 0) {
+            return;
+          }
+          let uniforms = new DataView(new ArrayBuffer(16));
+          uniforms.setUint32(0, config.maxPoints, true);
+          uniforms.setFloat32(4, config.densityWeight, true);
+          uniforms.setUint32(8, config.densityGroupCount, true);
+          device.queue.writeBuffer(uniformBuffer, 0, uniforms.buffer);
+          run(encoder, pipelines.viewportCull);
+          run(encoder, pipelines.densitySample);
+        },
+      };
+    },
   );
 }

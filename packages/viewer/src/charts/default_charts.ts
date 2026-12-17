@@ -23,7 +23,7 @@ export interface DefaultChartsConfig {
   table?: boolean | Partial<InstancesSpec>;
 
   /** Set to false to disable the embedding view, or an object to override spec properties */
-  embedding?: boolean | Partial<EmbeddingSpec>;
+  embedding?: boolean | (Partial<Omit<EmbeddingSpec, "data">> & { data?: Partial<EmbeddingSpec["data"]> });
 }
 
 interface ProjectionInput {
@@ -34,28 +34,12 @@ interface ProjectionInput {
   image?: string;
   importance?: string;
   neighbors?: string;
-  bounds?: { x: [number, number]; y: [number, number] } | null;
-  /** Names of pre-computed u16-quantised x/y columns. When set, the
-   *  scatter wire query becomes a pure scan — see `EmbeddingViewMosaic`. */
-  precomputed?: { x_u16: string; y_u16: string; y_is_mercator?: boolean } | null;
-  /** Viewport defaults from server-side bbox knowledge. See
-   *  `EmbeddingSpec.data.viewportHint`. */
-  viewportHint?: {
-    centerX: number;
-    centerY: number;
-    rangeX: number;
-    rangeY: number;
-    rowCount?: number;
-    skipDeferredRefine?: boolean;
-  } | null;
 }
 
 /** Synchronous chart specs that need no DB queries: embedding, predicates,
  *  and the instances table. Mount these *first* so the embedding view's own
- *  density+scatter queries can race in parallel with the slower
- *  per-column distinct-count discovery. On 75 M-row datasets, the wide
- *  APPROX_COUNT_DISTINCT batch takes 5–10 s, and gating the embedding mount
- *  on it shifted first-paint by exactly that much. */
+ *  queries can race in parallel with the slower per-column distinct-count
+ *  discovery. */
 export function defaultPrimaryCharts(options: {
   projection?: ProjectionInput;
   features?: string;
@@ -73,17 +57,21 @@ export function defaultPrimaryCharts(options: {
         x: projection.x,
         y: projection.y,
         text: projection.text,
-        isGis: projection.isGis,
+        ...(projection.isGis != null ? { isGis: projection.isGis } : {}),
         image: projection.image,
         importance: projection.importance,
-        bounds: projection.bounds,
-        precomputed: projection.precomputed,
-        viewportHint: projection.viewportHint,
         neighbors: projection.neighbors,
       },
     };
-    if (typeof config.embedding == "object") {
-      spec = { ...spec, ...config.embedding };
+    if (config.embedding != null && typeof config.embedding == "object") {
+      spec = {
+        ...spec,
+        ...config.embedding,
+        data: {
+          ...spec.data,
+          ...config.embedding.data,
+        },
+      };
     }
     charts.push(spec);
   }

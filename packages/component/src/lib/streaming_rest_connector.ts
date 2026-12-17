@@ -28,20 +28,18 @@
 
 import {
   restConnector,
+  type ArrowIPCBytes,
   type ArrowQueryRequest,
   type Connector,
+  type ConnectorQueryOptions,
   type ConnectorQueryRequest,
   type ExecQueryRequest,
-  type JSONQueryRequest,
 } from "@uwdata/mosaic-core";
-import { tableFromIPC, type Table } from "@uwdata/flechette";
 
 /** Same shape as Mosaic's ``restConnector`` options. */
 export interface StreamingRestConnectorOptions {
   /** Base URL of the DuckDB REST endpoint (e.g. ``http://127.0.0.1:5088/data/query``). */
   uri: string;
-  /** Flechette IPC extraction options. Forwarded to ``tableFromIPC``. */
-  ipc?: Parameters<typeof tableFromIPC>[1];
 }
 
 /** Sliding window over a queue of network chunks. ``peek``/``take`` work
@@ -271,12 +269,13 @@ async function readBodyAsMessages(res: Response): Promise<Uint8Array[]> {
   return messages;
 }
 
-async function fetchArrowMessages(uri: string, query: ArrowQueryRequest): Promise<Uint8Array[]> {
+async function fetchArrowMessages(uri: string, query: ArrowQueryRequest, signal?: AbortSignal): Promise<Uint8Array[]> {
   // Arrow requests are read-only. A single retry turns a transient local
   // socket truncation into a recovered refresh without retrying exec/DDL or
   // hiding persistent failures. HTTP errors and IPC decode errors are not
   // retried.
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       const res = await fetch(uri, {
         method: "POST",
@@ -284,12 +283,14 @@ async function fetchArrowMessages(uri: string, query: ArrowQueryRequest): Promis
         credentials: "omit",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(query),
+        signal,
       });
       if (!res.ok) {
         throw new Error(`[atlas-stream] arrow query failed with HTTP ${res.status}: ${await res.text()}`);
       }
       return await readBodyAsMessages(res);
     } catch (error) {
+      if (signal?.aborted) throw error;
       const retryable = error instanceof ArrowTransportError || error instanceof TypeError;
       if (!retryable || attempt >= 1) throw error;
       console.warn("[atlas-stream] arrow transport interrupted; retrying once", error);
@@ -302,19 +303,17 @@ async function fetchArrowMessages(uri: string, query: ArrowQueryRequest): Promis
  *  it the same way as ``restConnector`` and pass the result to
  *  ``coordinator.databaseConnector(...)``. */
 export function streamingRestConnector(options: StreamingRestConnectorOptions): Connector {
-  const baseConnector = restConnector({ uri: options.uri, ipc: options.ipc });
-  const ipcOptions = options.ipc;
-  async function query(query: ArrowQueryRequest): Promise<Table>;
-  async function query(query: ExecQueryRequest): Promise<void>;
-  async function query(query: JSONQueryRequest): Promise<Record<string, unknown>[]>;
-  async function query(query: ConnectorQueryRequest): Promise<unknown> {
-    // Non-arrow queries (small JSON / exec) go through the upstream
-    // connector unchanged.
+  const baseConnector = restConnector({ uri: options.uri });
+  function query(query: ArrowQueryRequest, queryOptions?: ConnectorQueryOptions): Promise<ArrowIPCBytes>;
+  function query(query: ExecQueryRequest, queryOptions?: ConnectorQueryOptions): Promise<void>;
+  async function query(
+    query: ConnectorQueryRequest,
+    queryOptions?: ConnectorQueryOptions,
+  ): Promise<ArrowIPCBytes | void> {
     if (query.type !== "arrow") {
-      return baseConnector.query(query as any);
+      return baseConnector.query(query as ExecQueryRequest, queryOptions);
     }
-    const messages = await fetchArrowMessages(options.uri, query as ArrowQueryRequest);
-    return tableFromIPC(messages, ipcOptions);
+    return await fetchArrowMessages(options.uri, query as ArrowQueryRequest, queryOptions?.signal);
   }
   return {
     query,

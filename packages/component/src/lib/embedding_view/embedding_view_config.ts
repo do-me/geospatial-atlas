@@ -4,11 +4,13 @@ export interface EmbeddingViewConfig {
   /** Color scheme. */
   colorScheme?: "light" | "dark" | null;
 
-  /** View mode. */
+  /** View mode. Ignored if the `layers` prop is specified. */
   mode?: "points" | "density" | null;
 
   /** Minimum average density for density contours to show up.
-   * The density is measured as number of points per square points (aka., px in CSS units). */
+   * The density is measured as number of points per square points (aka., px in CSS units).
+   * This sets the zoom level where the view transitions from density to points:
+   * it applies to all layers with `opacity: "auto"` (density fades out and points fade in as you zoom in). */
   minimumDensity?: number | null;
 
   /** Override the automatically calculated point size.
@@ -19,7 +21,8 @@ export interface EmbeddingViewConfig {
    * By default labels are generated automatically if the `labels` prop is not specified,
    * and a `text` column is specified in the Mosaic view,
    * or a `queryClusterLabels` callback is specified in the non-Mosaic view.
-   * Set this to `false` to disable automatic labels. */
+   * Set this to `false` to disable automatic labels.
+   * Ignored if the `layers` prop is specified. */
   autoLabelEnabled?: boolean | null;
 
   /** The density threshold to filter the clusters before generating automatic labels.
@@ -41,13 +44,6 @@ export interface EmbeddingViewConfig {
    * Default: 5 */
   downsampleDensityWeight?: number | null;
 
-  /** Cap on points to render while the user is actively dragging or wheeling.
-   * The configured `downsampleMaxPoints` still applies once the gesture
-   * settles. Setting this drops frame time during pan on very large datasets
-   * (75M-row Overture parquet goes from ~9 fps at 4M cap to ~25 fps at 200K
-   * during the gesture, then snaps to full quality on release).
-   * Default: 200,000. Set to null to disable adaptive capping. */
-  downsampleMaxPointsInteractive?: number | null;
   /** Enable GIS mode (Mercator projection for the Y axis). */
   isGis?: boolean | null;
 

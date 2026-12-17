@@ -132,6 +132,13 @@ def make_server(
     into a few seconds.
     """
 
+    if duckdb_uri not in (None, "wasm", "server") and not duckdb_uri.startswith(
+        ("http://", "https://")
+    ):
+        raise ValueError(
+            f"invalid DuckDB uri {duckdb_uri!r}: expected 'wasm', 'server', or an http(s):// URI"
+        )
+
     additional_tables = data_source.additional_tables
 
     app = FastAPI()
@@ -197,20 +204,11 @@ def make_server(
             meta["database"] = {"type": "rest"}
         else:
             # Point to the given uri.
-            if duckdb_uri.startswith("http"):
-                meta["database"] = {
-                    "type": "rest",
-                    "uri": duckdb_uri,
-                    "load": True,
-                }
-            elif duckdb_uri.startswith("ws"):
-                meta["database"] = {
-                    "type": "socket",
-                    "uri": duckdb_uri,
-                    "load": True,
-                }
-            else:
-                raise ValueError("invalid DuckDB uri")
+            meta["database"] = {
+                "type": "rest",
+                "uri": duckdb_uri,
+                "load": True,
+            }
         # MCP
         if mcp:
             meta["mcp"] = {"type": "websocket"}
@@ -313,10 +311,14 @@ def make_server(
         if dataset_is_view:
             return True
         try:
-            row = duckdb_connection.sql(
-                f"SELECT 1 FROM duckdb_views() WHERE view_name = '{dataset_table_name}'"
-            ).fetchone()
-            return row is not None
+            rows = (
+                duckdb_connection.sql(
+                    f"SELECT 1 FROM duckdb_views() WHERE view_name = '{dataset_table_name}'"
+                )
+                .limit(1)
+                .fetchall()
+            )
+            return len(rows) > 0
         except Exception:
             return False
 
@@ -478,22 +480,14 @@ def make_server(
                     return Response(
                         buf, headers={"Content-Type": "application/octet-stream"}
                     )
-                result = cursor.execute(sql)
                 if command == "exec":
+                    cursor.execute(sql)
                     if arrow_cache is not None:
                         arrow_cache.invalidate()
                     if debug_sql:
                         dt = (time.perf_counter() - t_start) * 1000
                         print(f"[sql exec {dt:6.1f}ms] ok", flush=True)
                     return JSONResponse({})
-                elif command == "json":
-                    data = result.df().to_json(orient="records")
-                    if debug_sql:
-                        dt = (time.perf_counter() - t_start) * 1000
-                        print(
-                            f"[sql json {dt:6.1f}ms] -> {len(data):,} bytes", flush=True
-                        )
-                    return Response(data, headers={"Content-Type": "application/json"})
                 else:
                     raise ValueError(f"Unknown command {command}")
         except Exception as e:

@@ -71,11 +71,15 @@ def test_default_materialise_is_view(latlon_parquet):
     path, n = latlon_parquet
     res = fast_load_parquet(str(path))
 
-    kind = res.connection.sql(
-        f"SELECT table_type FROM information_schema.tables "
-        f"WHERE table_name = '{res.table}'"
-    ).fetchone()
-    assert kind is not None and kind[0] == "VIEW"
+    kind = (
+        res.connection.sql(
+            f"SELECT table_type FROM information_schema.tables "
+            f"WHERE table_name = '{res.table}'"
+        )
+        .limit(1)
+        .fetchall()
+    )
+    assert kind and kind[0][0] == "VIEW"
     assert res.is_view is True
 
     assert res.row_count == n
@@ -92,11 +96,15 @@ def test_eager_materialise_returns_table(latlon_parquet):
     path, n = latlon_parquet
     res = fast_load_parquet(str(path), materialise="table")
 
-    kind = res.connection.sql(
-        f"SELECT table_type FROM information_schema.tables "
-        f"WHERE table_name = '{res.table}'"
-    ).fetchone()
-    assert kind is not None and kind[0] == "BASE TABLE"
+    kind = (
+        res.connection.sql(
+            f"SELECT table_type FROM information_schema.tables "
+            f"WHERE table_name = '{res.table}'"
+        )
+        .limit(1)
+        .fetchall()
+    )
+    assert kind and kind[0][0] == "BASE TABLE"
     assert res.is_view is False
 
     # Color-by ALTER + UPDATE must work directly against an eager-table load.
@@ -167,9 +175,11 @@ def test_view_query_after_load(latlon_parquet):
     assert out[4][2] == 4
 
     # Filter pushdown to specific id.
-    row = con.sql(
-        f'SELECT id, lon, lat FROM "{res.table}" WHERE "{res.id_column}" = 42'
-    ).fetchone()
+    row = (
+        con.sql(f'SELECT id, lon, lat FROM "{res.table}" WHERE "{res.id_column}" = 42')
+        .limit(1)
+        .fetchall()[0]
+    )
     assert row[0] == "row-42"
 
 
@@ -224,7 +234,7 @@ def test_limit_pushed_into_view(latlon_parquet):
     res = fast_load_parquet(str(path), limit=42)
     assert res.row_count == 42
     con = res.connection
-    n_actual = con.sql(f'SELECT COUNT(*) FROM "{res.table}"').fetchone()[0]
+    n_actual = con.sql(f'SELECT COUNT(*) FROM "{res.table}"').limit(1).fetchall()[0][0]
     assert n_actual == 42
 
 
@@ -340,12 +350,16 @@ def test_low_cardinality_varchar_becomes_enum(tmp_path):
     )
     assert counts == [("A", 50), ("B", 50), ("C", 50), ("D", 50)]
     # And the column type is the ENUM, not VARCHAR.
-    type_row = con.sql(
-        f"SELECT data_type FROM information_schema.columns "
-        f"WHERE table_name = '{res.table}' AND column_name = 'category'"
-    ).fetchone()
-    assert type_row is not None
-    assert "ENUM" in type_row[0].upper()
+    type_rows = (
+        con.sql(
+            f"SELECT data_type FROM information_schema.columns "
+            f"WHERE table_name = '{res.table}' AND column_name = 'category'"
+        )
+        .limit(1)
+        .fetchall()
+    )
+    assert type_rows
+    assert "ENUM" in type_rows[0][0].upper()
 
 
 def test_enum_threshold_zero_disables(tmp_path):
@@ -360,10 +374,14 @@ def test_enum_threshold_zero_disables(tmp_path):
     pq.write_table(table, str(path))
     res = fast_load_parquet(str(path), enum_threshold=0)
     assert res.enum_columns is None or not res.enum_columns
-    type_row = res.connection.sql(
-        f"SELECT data_type FROM information_schema.columns "
-        f"WHERE table_name = '{res.table}' AND column_name = 'category'"
-    ).fetchone()
+    type_row = (
+        res.connection.sql(
+            f"SELECT data_type FROM information_schema.columns "
+            f"WHERE table_name = '{res.table}' AND column_name = 'category'"
+        )
+        .limit(1)
+        .fetchall()[0]
+    )
     assert "ENUM" not in type_row[0].upper()
 
 

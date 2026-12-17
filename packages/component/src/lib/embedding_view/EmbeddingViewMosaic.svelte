@@ -1,31 +1,58 @@
 <!-- Copyright (c) 2025 Apple Inc. Licensed under MIT License. -->
 <script lang="ts">
   import { deepEquals, imageToDataUrl } from "@embedding-atlas/utils";
-  import { coordinator as defaultCoordinator, isSelection, makeClient, type MosaicClient } from "@uwdata/mosaic-core";
+  import {
+    coordinator as defaultCoordinator,
+    isSelection,
+    type MosaicClient,
+    type Selection,
+  } from "@uwdata/mosaic-core";
   import * as SQL from "@uwdata/mosaic-sql";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
 
-  // Side-effect import: registers a zstd codec with flechette so the
-  // Mosaic IPC decoder can inflate the compressed Arrow buffers the
-  // backend now emits. Imported here (not just from lib/index.ts) to
-  // cover viewer consumers that pull this component via the
-  // ``@embedding-atlas/component/svelte`` subpath, which bypasses the
-  // package's main entry and would otherwise hit a missing-codec
-  // error on the first scatter query. See ipc_codec.ts for context.
+  // Side-effect import: registers a zstd codec with flechette for consumers importing
+  // via the `@embedding-atlas/component/svelte` subpath.
   import "../ipc_codec.js";
 
   import EmbeddingViewImpl from "./EmbeddingViewImpl.svelte";
 
+  import { defaultCategoryColors } from "../colors.js";
   import { ImageSummarizer } from "../image_summarizer/image_summarizer.js";
   import { type Point, type Rectangle, type ViewportState } from "../utils.js";
+  import { MAX_MERCATOR_LAT, Viewport } from "../viewport_utils.js";
+  import {
+    categoryIndexExpr,
+    fieldExpr,
+    fieldKey,
+    scaleCategoryCount,
+    scaleColors,
+    type ColorScale,
+    type SQLField,
+  } from "./data/fields.js";
+  import { bitsetAny, normalizeKey, type KeyIndex } from "./data/key_index.js";
+  import {
+    chunkQuery,
+    MaskedArrays,
+    maskPositions,
+    TableStore,
+    type ColumnSpec,
+    type FilterMask,
+  } from "./data/table_store.js";
+  import { dataStats } from "./data_stats.js";
   import type { EmbeddingViewMosaicProps } from "./embedding_view_mosaic_api.js";
   import { IMAGE_LABEL_SIZE } from "./labels.js";
   import {
-    DataPointQuery,
-    predicateForDataPoints,
-    predicateForRangeSelection,
-    queryApproximateDensity,
-  } from "./mosaic_client.js";
+    defaultLayerSpecs,
+    layerContentKeys,
+    objectIds,
+    resolveDensityLayer,
+    resolvePointsLayer,
+    type AutoLabels,
+    type LabelSnapshot,
+    type ResolvedLayer,
+    type ResolvedSource,
+  } from "./layers.js";
+  import { DataPointQuery, predicateForDataPoints, predicateForRangeSelection } from "./mosaic_client.js";
   import type { DataPoint, DataPointID, LabelContent } from "./types.js";
   import {
     textSummarizerAdd,
@@ -39,10 +66,9 @@
     table,
     x,
     y,
-    bounds = null,
-    precomputed = null,
-    viewportHint = null,
     category = null,
+    colorScale = null,
+    color = null,
     text = null,
     image = null,
     importance = null,
@@ -61,401 +87,720 @@
     theme = null,
     viewportState = null,
     labels = null,
+    layers = null,
     customTooltip = null,
     customOverlay = null,
     onViewportState = null,
     onTooltip = null,
     onSelection = null,
     onRangeSelection = null,
+    onLayerValues = null,
     cache = null,
   }: EmbeddingViewMosaicProps = $props();
 
-  // Stable empty sentinel. Reusing one identity across "no data" updates
-  // lets the renderer's gpuBufferData identity check short-circuit
-  // instead of zero-filling the destination on every refresh.
-  const EMPTY_F32: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(0));
-
-  let xData: Float32Array<ArrayBuffer> = $state.raw(EMPTY_F32);
-  let yData: Float32Array<ArrayBuffer> = $state.raw(EMPTY_F32);
-  // Packed wire input — Uint32Array views into the arrow batch when the
-  // u32 wire path is active. ``EmbeddingViewImpl`` forwards these to the
-  // renderer, which uploads them to a u32 GPU storage buffer and unpacks
-  // to f32 via a one-shot compute pass. Avoids the 2.576 GB JS-side
-  // ``Float32Array(322M)`` allocation that previously held the heap at
-  // 5+ GB on cold load and broke pan-release on stock 4 GB Chrome tabs.
-  let xPackedData: Uint32Array<ArrayBuffer> | null = $state.raw(null);
-  let yPackedData: Uint32Array<ArrayBuffer> | null = $state.raw(null);
-  let coordsBoundsX: [number, number] | null = $state.raw(null);
-  let coordsBoundsY: [number, number] | null = $state.raw(null);
-  let categoryData: Uint8Array<ArrayBuffer> | null = $state.raw(null);
-  // True when ``yData`` arrived already Mercator-projected from the server
-  // (GIS Path C only). Prevents the ``EmbeddingViewImpl`` JS projection
-  // loop from re-projecting and producing nonsense coords.
-  let yIsAlreadyMercator: boolean = $state.raw(false);
-  let categoryCount: number = $state.raw(1);
-  let totalCount: number = $state.raw(1);
-  let maxDensity: number = $state.raw(1);
-  let defaultViewportState: ViewportState | null = $state.raw(null);
+  type LayerSpec = NonNullable<EmbeddingViewMosaicProps["layers"]>[number];
 
   let effectiveTooltip: DataPoint | null = $state.raw(null);
   let effectiveSelection: DataPoint[] | null = $state.raw(null);
   let effectiveRangeSelection: Rectangle | Point[] | null = $state.raw(null);
+  let isGis = $derived(config?.isGis ?? false);
 
-  let clientId: any | null = $state.raw(null);
+  // ---------------------------------------------------------------------------------------------------------------
+  // Data
+  //
+  // The columns of each table are loaded once by the TableStore, for all layers, ordered by the table's key column
+  // (its identifier column, or DuckDB's rowid), so the columns of a table are aligned. A filter is a mask (one query
+  // of the keys of the matching rows), applied to the loaded columns. Arrays and masks are never modified (a change
+  // gives new ones), so automatic labels are generated from consistent snapshots of the same data.
 
-  $effect(() => {
-    // Let Svelte track the dependencies. Include `bounds` and `precomputed`
-    // so changing from null → set (or back) rebuilds the client with the
-    // right SQL path.
-    let deps = { coordinator: coordinator, source: { table, x, y, category }, bounds, precomputed, viewportHint };
+  let store = $derived(new TableStore(coordinator));
+  $effect.pre(() => {
+    let current = store;
+    return () => current.destroy();
+  });
 
-    let client: { destroy: () => void } | null = null;
-    let didDestroy = false;
+  /** Report a failed query (e.g., a layer specifies a column or table that doesn't exist). */
+  function logError(what: any, error: unknown) {
+    console.error(`Embedding view: failed to load ${JSON.stringify(what)}`, error);
+  }
 
-    async function initClient() {
-      let source = deps.source;
-      // Fast path: when the data source advertises a ``viewportHint`` (the
-      // server already knows the bbox + row count from the parquet
-      // footer), we can synthesise a centerX / centerY / scaler /
-      // totalCount without any query at all. The remaining unknown is
-      // ``maxDensity``, which the density ramp uses for color saturation —
-      // we kick off the same TABLESAMPLE query but in parallel with the
-      // scatter mount, so the ramp converges shortly after first paint
-      // instead of blocking the embedding view's mount on a 5 s
-      // APPROX_QUANTILE+STDDEV round trip.
-      let approxDensity: Awaited<ReturnType<typeof queryApproximateDensity>>;
-      if (viewportHint != null) {
-        const range = Math.max(viewportHint.rangeX, viewportHint.rangeY, 1e-9);
-        const hintedScaler = 1.0 / (range * 0.5);
-        approxDensity = {
-          centerX: viewportHint.centerX,
-          centerY: viewportHint.centerY,
-          scaler: hintedScaler,
-          totalCount: viewportHint.rowCount ?? 0,
-          // ``categoryCount`` is overwritten below if a category column is
-          // bound; leave a benign default for the no-category case.
-          categoryCount: 1,
-          // Approximate the upper bound of points-per-bin so the density
-          // colour ramp has something sensible until the real value
-          // arrives. Worst case ~5 % of points in the densest bin.
-          maxDensity: viewportHint.rowCount
-            ? (viewportHint.rowCount * 0.05) / Math.max(0.01 / hintedScaler, 1e-12) ** 2
-            : 1,
-        };
-        // Refine ``maxDensity`` in the background AFTER the scatter query
-        // has had a clear runway. Firing immediately would compete with
-        // the scatter SQL on DuckDB's thread pool — on a 75 M-row file
-        // both queries scan the same ~600 MB of column data, so a
-        // sequential schedule is actually faster end-to-end. 2 s is long
-        // enough for the scatter to land first on cold loads.
-        // Skip the deferred refinement entirely when the loader signals
-        // it (very-large datasets — APPROX_QUANTILE on 322 M rows is
-        // 200 s of DB load for sub-percent accuracy gain in the colour
-        // ramp; the ``viewportHint`` heuristic is good enough at that
-        // density).
-        if (!viewportHint.skipDeferredRefine) {
-          setTimeout(() => {
-            if (didDestroy) return;
-            const t0 = performance.now();
-            queryApproximateDensity(deps.coordinator, source)
-              .then((real) => {
-                if (didDestroy) return;
-                const dt = performance.now() - t0;
-                console.info(`[atlas-stage] deferred-density-refine done in ${dt.toFixed(0)}ms`, {
-                  categoryCount: real.categoryCount,
-                  totalCount: real.totalCount,
-                  maxDensity: real.maxDensity,
-                });
-                totalCount = real.totalCount || totalCount;
-                maxDensity = real.maxDensity;
-                categoryCount = real.categoryCount;
-              })
-              .catch(() => {});
-          }, 2000);
-        } else {
-          console.info("[atlas-stage] deferred-density-refine SKIPPED (viewportHint.skipDeferredRefine)");
-        }
-      } else {
-        approxDensity = await queryApproximateDensity(deps.coordinator, source);
-      }
-      if (didDestroy) {
+  // Ids for Selection objects (part of source and mask keys).
+  const objectId = objectIds();
+  function selectionId(selection: Selection | null): number | null {
+    return selection != null ? objectId(selection) : null;
+  }
+
+  interface LayerColumns {
+    table: string;
+    /** The table's key column: its identifier column, or null for DuckDB's rowid. */
+    key: string | null;
+    /** The x and y fields (null if a layer on another table doesn't specify them). */
+    x: SQLField | null;
+    y: SQLField | null;
+    category: SQLField | null;
+    text: SQLField | null;
+    image: SQLField | null;
+    importance: SQLField | null;
+  }
+
+  /** A category field, and the scale that maps its values to category indices. */
+  interface CategorySpec {
+    field: SQLField;
+    scale: ColorScale | null;
+  }
+
+  /** The data of a points or density layer: a table's fields, filtered by a selection. */
+  interface SourceDescriptor {
+    table: string;
+    key: string | null;
+    x: SQLField;
+    y: SQLField;
+    category: CategorySpec | null;
+    filter: Selection | null;
+  }
+
+  /** A key of the category indices of a category spec (the scale's colors don't change them). */
+  function categoryKey(c: CategorySpec | null): string | null {
+    if (c == null) {
+      return null;
+    }
+    let s = c.scale;
+    let indices =
+      scaleCategoryCount(s) != null ? [s!.domain?.map(String) ?? null, s!.thresholds ?? null, s!.type ?? null] : null;
+    return JSON.stringify([fieldKey(c.field), indices]);
+  }
+
+  /** The SQL expression of a category spec's indices. */
+  function categoryExpr(c: CategorySpec): SQL.ExprNode {
+    return categoryIndexExpr(fieldExpr(c.field), c.scale);
+  }
+
+  /** The colors of category indices with a scale (null: default colors). */
+  /** The colors of category indices: a scale's colors, otherwise the fallback (`categoryColors`, which a scale
+   *  replaces even without a range). Null: default colors. */
+  function colorsOf(scale: ColorScale | null, fallback: string[] | null): string[] | null {
+    return scale != null ? (scaleColors(scale) ?? scale.range ?? null) : fallback;
+  }
+
+  interface PlannedLayer {
+    spec: LayerSpec;
+    /** The content-based key (see layerContentKeys). */
+    key: string;
+    /** The id for reporting: the user-specified id, or the layer's index. */
+    id: string;
+    columns: LayerColumns;
+    filter: Selection | null;
+    /** The source key of a points or density layer (layers with the same data share a source). */
+    source: string | null;
+    descriptor: SourceDescriptor | null;
+    /** Whether the layer colors by category. */
+    useCategory: boolean;
+  }
+
+  let mainCategory: CategorySpec | null = $derived(category != null ? { field: category, scale: colorScale } : null);
+  let mainDescriptor: SourceDescriptor = $derived({ table, key: identifier, x, y, category: mainCategory, filter });
+  /** The category index of the main data (tooltips and selections report it as the point's category). */
+  // Fields used by the selection clauses and the point query, which only change when their SQL changes (so that,
+  // e.g., an equal `{ sql }` object or color scale passed again doesn't publish the clauses again).
+  let xKey = $derived(fieldKey(x));
+  let yKey = $derived(fieldKey(y));
+  let textKey = $derived(fieldKey(text));
+  let mainCategoryKey = $derived(categoryKey(mainCategory));
+  let stableX: SQLField = $derived.by(() => {
+    xKey;
+    return untrack(() => x);
+  });
+  let stableY: SQLField = $derived.by(() => {
+    yKey;
+    return untrack(() => y);
+  });
+  let stableText: SQLField | null = $derived.by(() => {
+    textKey;
+    return untrack(() => text);
+  });
+  let mainCategoryIndex: SQL.ExprNode | null = $derived.by(() => {
+    mainCategoryKey;
+    return untrack(() => (mainCategory != null ? categoryExpr(mainCategory) : null));
+  });
+  /** The colors of the main data: by category, or the fixed color. */
+  let mainColors: string[] | null = $derived(
+    category != null ? colorsOf(colorScale, categoryColors) : color != null ? [color] : categoryColors,
+  );
+
+  /** A key of a source's data: its columns (table, key, x, y, category) and filter. Optionally without the category
+   *  (the positions that layers without categories can share) or without the filter (the columns to load). */
+  function descriptorKey(d: SourceDescriptor, options: { category?: boolean; filter?: boolean } = {}): string {
+    return JSON.stringify([
+      d.table,
+      d.key,
+      fieldKey(d.x),
+      fieldKey(d.y),
+      isGis,
+      options.category === false ? null : categoryKey(d.category),
+      options.filter === false ? null : selectionId(d.filter),
+    ]);
+  }
+
+  /** The source key ("main" for the main data). Sources with the same key share their data and GPU buffers. */
+  function sourceKey(descriptor: SourceDescriptor): string {
+    let key = descriptorKey(descriptor);
+    return key == descriptorKey(mainDescriptor) ? "main" : key;
+  }
+
+  /** The columns to load for a source (aligned by the table's key). */
+  function descriptorColumns(d: SourceDescriptor): ColumnSpec[] {
+    return [
+      ...positionColumns(d.x, d.y),
+      ...(d.category != null ? [{ expr: categoryExpr(d.category), type: "uint8" as const }] : []),
+    ];
+  }
+
+  function positionColumns(x: SQLField, y: SQLField): ColumnSpec[] {
+    const rawY = fieldExpr(y);
+    const yExpr = isGis
+      ? SQL.sql`(LN(TAN(PI()/4 + LEAST(GREATEST(${rawY}, -${MAX_MERCATOR_LAT}), ${MAX_MERCATOR_LAT}) * PI() / 360)) * 180 / PI())`
+      : rawY;
+    return [
+      { expr: fieldExpr(x), type: "float32" },
+      { expr: yExpr, type: "float32" },
+    ];
+  }
+
+  function columnSetKey(d: SourceDescriptor) {
+    return descriptorKey(d, { filter: false });
+  }
+
+  function maskKey(table: string, key: string | null, filter: Selection): string {
+    return JSON.stringify([table, key, selectionId(filter)]);
+  }
+
+  function layerColumns(spec: LayerSpec): LayerColumns {
+    let data: {
+      table?: string;
+      identifier?: string | null;
+      x?: SQLField;
+      y?: SQLField;
+      category?: SQLField | null;
+      text?: SQLField | null;
+      image?: SQLField | null;
+      importance?: SQLField | null;
+    } = spec.data ?? {};
+    // Fields are inherited from the component only when the layer uses the same table.
+    let inherit = data.table == null || data.table == table;
+    let get = <T,>(value: T | null | undefined, fallback: T | null): T | null =>
+      value !== undefined ? value : inherit ? fallback : null;
+    // A layer with a fixed color doesn't inherit the component's category.
+    let inheritedCategory = spec.type != "labels" && spec.color != null ? null : category;
+    return {
+      table: data.table ?? table,
+      key: get(data.identifier, identifier),
+      x: get(data.x, x),
+      y: get(data.y, y),
+      category: spec.type != "labels" ? get(data.category, inheritedCategory) : null,
+      text: spec.type == "labels" ? get(data.text, text) : null,
+      image: spec.type == "labels" ? get(data.image, image) : null,
+      importance: spec.type == "labels" ? get(data.importance, importance) : null,
+    };
+  }
+
+  /** Whether a layer's category is the component's (the same table and field). */
+  function isMainCategory(columns: LayerColumns): boolean {
+    return columns.table == table && category != null && fieldKey(columns.category) == fieldKey(category);
+  }
+
+  /** Whether automatic labels can be generated from the columns: a text column, or image and importance columns. */
+  function hasLabelColumns(columns: LayerColumns): boolean {
+    return columns.text != null || (columns.image != null && columns.importance != null);
+  }
+
+  // Warn once per layer about layers that can't be drawn.
+  let warnedLayers = new Set<string>();
+
+  function planLayers(layers: LayerSpec[] | null): PlannedLayer[] {
+    let specs: LayerSpec[] = layers ?? defaultLayerSpecs(config, labels);
+    let result: PlannedLayer[] = [];
+    specs.forEach((spec, index) => {
+      if (spec.visible === false) {
         return;
       }
-      let scaler = approxDensity.scaler * 0.95; // shrink a bit so the point is not exactly on the edge.
-      defaultViewportState = { x: approxDensity.centerX, y: approxDensity.centerY, scale: scaler };
-      totalCount = approxDensity.totalCount;
-      maxDensity = approxDensity.maxDensity;
-      categoryCount = approxDensity.categoryCount;
-
-      // Wire-packing: when axis-aligned bounds are advertised by the data
-      // source, pack x/y as u32 on the wire (linear min→0, max→2³² − 1)
-      // and unpack to f32 on the GPU. u32 is the same wire size as raw
-      // f32 but quantises to ~range / (2³² − 1) — at the eubucco 40°-lon
-      // span that is 1.5 cm per step, sub-pixel at any zoom (the prior
-      // u16 cut quantised to ~110 m and produced a visible street-level
-      // grid the moment the user zoomed past city scale).
-      //
-      // Wire size at 322 M without category: 2.576 GB. Modern V8/Chrome
-      // handle this above the historic 2 GB ceiling on 64-bit hosts; if
-      // a future dataset trips it the fallback is server-side IPC zstd
-      // compression (the table is sorted on the precomputed columns so
-      // adjacent u32 deltas are tiny — zstd squashes the wire to ~10 %).
-      //
-      // Three SQL paths:
-      //   (A) precomputed + bounds  → SELECT __x_u32__, __y_u32__ — pure
-      //       scan, no per-row arithmetic. Loader baked the cast at CTAS.
-      //   (B) bounds only           → ((x - xMin) * xScale)::UINTEGER —
-      //       single FMA per row, no GREATEST/LEAST clamps. Bounds are
-      //       trusted (the loader computed them); near-bound floats may
-      //       round to 2³² but UINTEGER cast wraps to 0 — for our
-      //       use-case (sub-pixel quant noise in display coords) that
-      //       is invisible. We still defend against NULL via COALESCE.
-      //   (C) no bounds             → f32 passthrough, identical wire
-      //       bytes to (B) but no GPU unpack pass.
-      const packed = bounds != null;
-      const packedBounds = bounds;
-      const precomputedCols = precomputed;
-      // GIS detection: prefer the explicit ``config.isGis`` (set by
-      // ``Embedding.svelte``) but fall back to the ``viewportHint``
-      // signal — when the loader advertised one, the dataset is GIS by
-      // construction. ``server-side mercator`` is a major win only on
-      // the Path-C f32 wire (Path A/B coords are pre-quantised to the
-      // same linear bounds, no projection needed there).
-      const gisProjectInQuery = !packed && (config?.isGis === true || viewportHint != null);
-      // Path A's precomputed y column may already encode Mercator-projected
-      // values (loader pre-projected at view-definition time). When it
-      // does, advertise it through ``yIsAlreadyMercator`` so
-      // ``EmbeddingViewImpl`` skips its 5.9 s JS Mercator loop on 322 M
-      // rows.
-      const precomputedYIsMerc =
-        packed && precomputedCols != null && (precomputedCols as { y_is_mercator?: boolean }).y_is_mercator === true;
-      yIsAlreadyMercator = gisProjectInQuery || precomputedYIsMerc;
-      client = makeClient({
-        coordinator: deps.coordinator,
-        selection: filter ?? undefined,
-        query: (predicate) => {
-          // NOTE: We previously pre-released ``xPackedData``/``yPackedData``
-          // here on filter change to give V8 ArrayBuffer headroom for the
-          // incoming response. That backfired: when the subsequent
-          // ``queryResult`` toArray() also OOMs (e.g. 164 M residential
-          // with the c column needs 1412 MB and there is still a 6+ GB
-          // Arrow-chunk leak retaining most of the heap), the renderer is
-          // left with empty state and a blank canvas indefinitely. Better
-          // to keep showing the last good data; the new fetch may still
-          // fail but at least the prior 322 M render persists. Real fix
-          // is to plug the chunk leak (D).
-          let xExpr: any;
-          let yExpr: any;
-          if (packed && packedBounds != null && precomputedCols != null) {
-            // Path (A) — fastest. ~6× the on-the-fly cast at 300 M.
-            xExpr = SQL.column(precomputedCols.x_u16);
-            yExpr = SQL.column(precomputedCols.y_u16);
-          } else if (packed && packedBounds != null) {
-            // Path (B) — drop clamps, fold to single FMA. ~2.4× the
-            // GREATEST/LEAST/ROUND form measured at 300 M.
-            const [xMin, xMax] = packedBounds.x;
-            const [yMin, yMax] = packedBounds.y;
-            const U32_MAX = 4_294_967_295;
-            const xScale = U32_MAX / (xMax - xMin);
-            const yScale = U32_MAX / (yMax - yMin);
-            xExpr = SQL.sql`((COALESCE(${SQL.column(source.x)}, ${xMin}) - ${xMin}) * ${xScale})::UINTEGER`;
-            yExpr = SQL.sql`((COALESCE(${SQL.column(source.y)}, ${yMin}) - ${yMin}) * ${yScale})::UINTEGER`;
-          } else {
-            xExpr = SQL.sql`${SQL.column(source.x)}::FLOAT`;
-            // Server-side Mercator projection (GIS Path C only). Saves
-            // ~1.8 s on 75 M-row cold loads — DuckDB's vectorised
-            // tan/log is C-level fast, while the equivalent JS loop
-            // single-threads through ``Math.tan`` 75 M times.
-            // ``yIsAlreadyMercator`` tells ``EmbeddingViewImpl`` to
-            // skip its own projection so we don't double-project.
-            yExpr = gisProjectInQuery
-              ? SQL.sql`(LN(TAN(PI()/4 + ${SQL.column(source.y)} * PI() / 360))*180/PI())::FLOAT`
-              : SQL.sql`${SQL.column(source.y)}::FLOAT`;
-          }
-          return SQL.Query.from(source.table)
-            .select({
-              x: xExpr,
-              y: yExpr,
-              ...(source.category != null ? { c: SQL.sql`${SQL.column(source.category)}::UTINYINT` } : {}),
-            })
-            .where(predicate);
-        },
-        queryResult: async (data: any) => {
-          // Browser-side scatter pipeline timing — surfaces in DevTools.
-          // ``getChild().toArray()`` is the suspect: if DuckDB exports
-          // multi-chunk Arrow (default), this allocates a fresh
-          // Float32Array of N rows and memcpy's every chunk into it. With
-          // server-side ``combine_chunks`` we get a single chunk, and
-          // toArray returns the underlying buffer view at zero cost.
-          const t0 = performance.now();
-          const numRowsHint = data && typeof data.numRows === "number" ? data.numRows : -1;
-          console.info(`[atlas-stage] scatter-queryResult arrived numRows=${numRowsHint} at ${t0.toFixed(0)}`);
-          // Drop the previous batch's heap refs BEFORE allocating the next.
-          // Each ``getChild().toArray()`` materialises a fresh contiguous
-          // buffer (DuckDB emits multi-chunk Arrow at this size, so toArray
-          // memcpy-concatenates into a new ArrayBuffer). At 322 M rows that
-          // is two 1.29 GB Uint32Arrays + a 322 MB Uint8Array. If the
-          // previous batch's arrays are still anchored in the renderer
-          // signals, peak heap doubles to ~5.8 GB — which trips V8's
-          // ArrayBuffer allocator on zoom-out (full-extent re-fetch).
-          xPackedData = null;
-          yPackedData = null;
-          xData = EMPTY_F32;
-          yData = EMPTY_F32;
-          categoryData = null;
-          // Yield to a macrotask so Svelte 5's ``$state.raw`` flush can
-          // propagate the nulls into ``EmbeddingViewImpl`` and from there
-          // into ``renderer.setProps`` BEFORE we ask V8 for the next 1.3
-          // GB. Heap snapshot under the bug showed 4 × 627 MiB
-          // Uint32Arrays pinned via ``renderer.lastXPacked``/
-          // ``lastYPacked``; the renderer-side fix in ``renderer.ts``
-          // releases them when ``setProps({xPacked: null})`` fires, but
-          // that fire is microtask-deferred. Without this yield we run
-          // ``toArray()`` while the renderer still holds the prior
-          // 1.3 GB+1.3 GB and OOM. ``setTimeout(0)`` is enough to drain
-          // both Svelte's flush microtask and the subsequent setProps
-          // call. ~1 ms latency, negligible against a multi-second
-          // scatter.
-          await new Promise((r) => setTimeout(r, 0));
-          // Force a major GC between releasing the prior render's
-          // buffers and allocating the new ones. With the yield above
-          // the renderer has just released its lastXPacked/lastYPacked,
-          // so this sweep can actually reclaim them. Requires
-          // Electron's ``--expose-gc`` js-flag (set in
-          // apps/desktop/electron/main.ts). Gated by row count so the
-          // dev/standalone packages (where ``gc`` is never exposed) and
-          // small datasets pay no cost.
-          if (numRowsHint > 50_000_000 && typeof (globalThis as any).gc === "function") {
-            (globalThis as any).gc();
-          }
-          let xArray, yArray, categoryArray;
-          try {
-            xArray = data.getChild("x").toArray();
-            yArray = data.getChild("y").toArray();
-            categoryArray = data.getChild("c")?.toArray() ?? null;
-          } catch (err) {
-            console.error(`[atlas-stage] scatter-queryResult toArray() failed:`, err);
-            throw err;
-          }
-          const t1 = performance.now();
-
-          // Wire format dictates the renderer's fill path. When the
-          // server hands back u32-packed coordinates, we forward the
-          // Uint32Array directly to the renderer so it can upload to a
-          // u32 GPU storage buffer and run the one-shot unpack compute
-          // pass. Skipping the JS-side ``new Float32Array(N)`` round
-          // trip avoids allocating a *second* 1.288 GB-per-axis copy of
-          // the wire payload on the JS heap — on a 322 M dataset that
-          // alone used to push a stock 4 GB Chrome tab into a
-          // blank-canvas state after pan-release. The packed path keeps
-          // the JS-side footprint at the wire size (one Uint32Array
-          // per axis), held only long enough to writeBuffer it to GPU.
-          let nextXPacked: Uint32Array<ArrayBuffer> | null = null;
-          let nextYPacked: Uint32Array<ArrayBuffer> | null = null;
-          let nextBoundsX: [number, number] | null = null;
-          let nextBoundsY: [number, number] | null = null;
-          let nextX: Float32Array<ArrayBuffer> = EMPTY_F32;
-          let nextY: Float32Array<ArrayBuffer> = EMPTY_F32;
-          if (packed && packedBounds != null && (xArray instanceof Uint32Array || yArray instanceof Uint32Array)) {
-            // Coerce in case only one axis came back u32 (Path B can
-            // emit either; Path A always emits both).
-            if (!(xArray instanceof Uint32Array)) {
-              xArray = xArray != null ? new Uint32Array(xArray) : null;
-            }
-            if (!(yArray instanceof Uint32Array)) {
-              yArray = yArray != null ? new Uint32Array(yArray) : null;
-            }
-            nextXPacked = xArray as Uint32Array<ArrayBuffer>;
-            nextYPacked = yArray as Uint32Array<ArrayBuffer>;
-            nextBoundsX = [packedBounds.x[0], packedBounds.x[1]];
-            nextBoundsY = [packedBounds.y[0], packedBounds.y[1]];
-          } else {
-            if (xArray != null && !(xArray instanceof Float32Array)) {
-              xArray = new Float32Array(xArray);
-            }
-            if (yArray != null && !(yArray instanceof Float32Array)) {
-              yArray = new Float32Array(yArray);
-            }
-            nextX = (xArray ?? new Float32Array()) as Float32Array<ArrayBuffer>;
-            nextY = (yArray ?? new Float32Array()) as Float32Array<ArrayBuffer>;
-          }
-          if (categoryArray != null && !(categoryArray instanceof Uint8Array)) {
-            categoryArray = new Uint8Array(categoryArray);
-          }
-          const t2 = performance.now();
-          xPackedData = nextXPacked;
-          yPackedData = nextYPacked;
-          coordsBoundsX = nextBoundsX;
-          coordsBoundsY = nextBoundsY;
-          xData = nextX;
-          yData = nextY;
-          categoryData = categoryArray;
-          updateTooltip(null);
-          updateSelection(null);
-          const n = (xArray as any)?.length ?? 0;
-          if (n > 1_000_000) {
-            const mb =
-              (((xArray as any)?.byteLength ?? 0) +
-                ((yArray as any)?.byteLength ?? 0) +
-                (categoryArray?.byteLength ?? 0)) /
-              1024 /
-              1024;
-            const path = nextXPacked != null ? "u32-direct" : "f32";
-            console.log(
-              `[scatter] ${n.toLocaleString()} pts (${mb.toFixed(0)} MB JS heap, ${path}) | toArray=${(t1 - t0).toFixed(0)} ms | typed-array-coerce=${(t2 - t1).toFixed(0)} ms`,
-            );
-          }
-        },
-      });
-      (client as any).reset = () => {
-        reset();
+      let id = spec.id ?? String(index);
+      let columns = layerColumns(spec);
+      // Static labels don't need data, so they don't need x and y either.
+      let isStaticLabels = spec.type == "labels" && spec.labels != null;
+      if ((columns.x == null || columns.y == null) && !isStaticLabels) {
+        let warning = `Embedding view layer "${id}" uses a different table, x and y must be specified.`;
+        if (!warnedLayers.has(warning)) {
+          warnedLayers.add(warning);
+          console.warn(warning);
+        }
+        return;
+      }
+      // Points and density layers on the component's table default to the component's filter.
+      // Layers on other tables default to no filter (the component's filter is for its own table).
+      // Labels layers default to no filter, so automatic labels are generated once from all data.
+      let filteredByDefault = spec.type != "labels" && columns.table == table;
+      let layerFilter = spec.filter !== undefined ? spec.filter : filteredByDefault ? filter : null;
+      let useCategory = spec.type != "labels" && columns.category != null;
+      let descriptor: SourceDescriptor | null = null;
+      let source: string | null = null;
+      if (useCategory) {
+        // The layer's scale, or the component's for the component's category.
+        let scale =
+          spec.type != "labels" && spec.colorScale !== undefined
+            ? spec.colorScale
+            : isMainCategory(columns)
+              ? colorScale
+              : null;
+        let { table, key, x, y } = columns;
+        descriptor = { table, key, x: x!, y: y!, category: { field: columns.category!, scale }, filter: layerFilter };
+        source = sourceKey(descriptor);
+      }
+      result.push({ spec, key: "", id, columns, filter: layerFilter, source, descriptor, useCategory });
+    });
+    // Points and density layers without categories share the source of the main data, or of another layer with the
+    // same table, x, y, and filter (regardless of its category). The columns are loaded once either way; sharing a
+    // source also shares its GPU buffers.
+    for (let layer of result) {
+      if (layer.useCategory || layer.spec.type == "labels") {
+        continue;
+      }
+      let c = layer.columns;
+      let own: SourceDescriptor = {
+        table: c.table,
+        key: c.key,
+        x: c.x!,
+        y: c.y!,
+        category: null,
+        filter: layer.filter,
       };
-      clientId = client;
+      let positions = descriptorKey(own, { category: false });
+      let matches = (d: SourceDescriptor) => descriptorKey(d, { category: false }) == positions;
+      if (matches(mainDescriptor)) {
+        layer.descriptor = mainDescriptor;
+      } else {
+        let other = result.find((l) => l.useCategory && matches(l.descriptor!));
+        layer.descriptor = other?.descriptor ?? own;
+      }
+      layer.source = sourceKey(layer.descriptor);
     }
+    // Content-based keys (see layerContentKeys). Labels layers are keyed by their label columns.
+    let keys = layerContentKeys(
+      result.map((l) => ({
+        type: l.spec.type,
+        source: l.source,
+        content:
+          l.spec.type == "labels"
+            ? JSON.stringify([
+                l.columns.table,
+                fieldKey(l.columns.x),
+                fieldKey(l.columns.y),
+                fieldKey(l.columns.text),
+                fieldKey(l.columns.image),
+                fieldKey(l.columns.importance),
+              ])
+            : undefined,
+      })),
+    );
+    result.forEach((layer, i) => {
+      layer.key = keys[i];
+    });
+    return result;
+  }
 
-    initClient();
+  let plannedLayers = $derived(planLayers(layers));
 
-    return () => {
-      clientId = null;
-      didDestroy = true;
-      client?.destroy();
+  // Loaded columns (x, y, and category) of the main data and of the points and density layers, by column set key.
+  interface ColumnSet {
+    x: Float32Array<ArrayBuffer>;
+    y: Float32Array<ArrayBuffer>;
+    category: Uint8Array<ArrayBuffer> | null;
+  }
+  let columnSets: Record<string, ColumnSet> = $state.raw({});
+  // Filter masks, by mask key.
+  let masks: Record<string, FilterMask> = $state.raw({});
+  // The store that `columnSets`, `masks`, and the mask clients belong to.
+  let dataStore: TableStore | null = null;
+  let requestedColumnSets = new Set<string>();
+  let maskClients = new Map<string, MosaicClient>();
+  // The mask clients by mask key (a snapshot of `maskClients`, for `selfClients`).
+  let activeMaskClients: Map<string, MosaicClient> = $state.raw(new Map());
+
+  let neededDescriptors: SourceDescriptor[] = $derived([
+    mainDescriptor,
+    ...plannedLayers.filter((l) => l.descriptor != null).map((l) => l.descriptor!),
+  ]);
+
+  // Masks needed by the main data and the layers that are filtered.
+  let neededMasks: Map<string, { table: string; key: string | null; filter: Selection }> = $derived.by(() => {
+    let result = new Map<string, { table: string; key: string | null; filter: Selection }>();
+    let add = (table: string, key: string | null, filter: Selection | null) => {
+      if (filter != null) {
+        result.set(maskKey(table, key, filter), { table, key, filter });
+      }
     };
+    add(table, identifier, filter);
+    for (let layer of plannedLayers) {
+      add(layer.columns.table, layer.columns.key, layer.filter);
+    }
+    return result;
   });
+
+  /** Release the columns that no layer needs anymore (so switching columns doesn't keep every column in memory).
+   *  Column sets are released once all needed sets are loaded, so a layer keeps its data until its new data
+   *  arrives (e.g., when its category changes). */
+  function releaseColumns(currentStore: TableStore) {
+    let descriptors = untrack(() => neededDescriptors);
+    let needed = new Set(descriptors.map(columnSetKey));
+    for (let k of [...requestedColumnSets]) {
+      if (!needed.has(k)) {
+        requestedColumnSets.delete(k);
+      }
+    }
+    let current = untrack(() => columnSets);
+    if ([...needed].every((k) => k in current) && Object.keys(current).some((k) => !needed.has(k))) {
+      columnSets = Object.fromEntries(Object.entries(current).filter(([k]) => needed.has(k)));
+    }
+    // The store keeps the columns of the needed column sets and of the labels layers.
+    let labelsColumns = untrack(() => plannedLayers)
+      .filter((l) => l.spec.type == "labels" && l.spec.labels == null && hasLabelColumns(l.columns))
+      .map((l) => ({
+        table: l.columns.table,
+        key: l.columns.key,
+        columns: [
+          ...positionColumns(l.columns.x!, l.columns.y!),
+          ...(l.columns.image != null && l.columns.importance != null
+            ? [{ expr: fieldExpr(l.columns.importance), type: "float64" as const }]
+            : []),
+        ],
+      }));
+    currentStore.retain([
+      ...descriptors.map((d) => ({ table: d.table, key: d.key, columns: descriptorColumns(d) })),
+      ...labelsColumns,
+    ]);
+  }
+
+  function destroyMaskClients() {
+    for (let client of maskClients.values()) {
+      client.destroy();
+    }
+    maskClients.clear();
+    activeMaskClients = new Map();
+  }
+
+  // Load the needed column sets, and keep the mask clients in sync with the needed masks.
+  $effect.pre(() => {
+    let currentStore = store;
+    let descriptors = neededDescriptors;
+    let needed = neededMasks;
+    untrack(() => {
+      if (dataStore !== currentStore) {
+        destroyMaskClients();
+        dataStore = currentStore;
+        requestedColumnSets.clear();
+        columnSets = {};
+        masks = {};
+      }
+      for (let d of descriptors) {
+        let k = columnSetKey(d);
+        if (requestedColumnSets.has(k)) {
+          continue;
+        }
+        requestedColumnSets.add(k);
+        currentStore
+          .columns(d.table, d.key, descriptorColumns(d))
+          .then(([cx, cy, cc]) => {
+            if (dataStore === currentStore) {
+              columnSets = {
+                ...columnSets,
+                [k]: {
+                  x: cx as Float32Array<ArrayBuffer>,
+                  y: cy as Float32Array<ArrayBuffer>,
+                  category: (cc as Uint8Array<ArrayBuffer> | undefined) ?? null,
+                },
+              };
+              releaseColumns(currentStore);
+            }
+          })
+          .catch((error) => {
+            requestedColumnSets.delete(k);
+            logError({ table: d.table, x: d.x, y: d.y, category: d.category?.field ?? null }, error);
+          });
+      }
+      releaseColumns(currentStore);
+      for (let [k, client] of maskClients) {
+        if (!needed.has(k)) {
+          client.destroy();
+          maskClients.delete(k);
+          let { [k]: _, ...rest } = masks;
+          masks = rest;
+        }
+      }
+      for (let [k, m] of needed) {
+        if (maskClients.has(k)) {
+          continue;
+        }
+        let client = currentStore.filterMask(m.table, m.key, m.filter, {
+          onMask: (mask) => {
+            if (maskClients.get(k) !== client) {
+              return;
+            }
+            masks = { ...masks, [k]: mask };
+          },
+          onError: (error) => logError({ table: m.table, filter: "mask" }, error),
+        });
+        maskClients.set(k, client);
+      }
+      if (
+        activeMaskClients.size != maskClients.size ||
+        [...maskClients].some(([k, client]) => activeMaskClients.get(k) !== client)
+      ) {
+        activeMaskClients = new Map(maskClients);
+      }
+    });
+  });
+
+  onDestroy(destroyMaskClients);
+
+  // When the main data's filter changes, the tooltip and selection are cleared (they may be filtered out).
+  let mainMask: FilterMask | null = $derived(
+    filter != null ? (masks[maskKey(table, identifier, filter)] ?? null) : null,
+  );
+  $effect.pre(() => {
+    mainMask;
+    untrack(() => {
+      updateTooltip(null);
+      updateSelection(null);
+    });
+  });
+
+  const maskedArrays = new MaskedArrays();
+  const emptyFloat32Array = new Float32Array();
+
+  /** The data of a source: its columns, and the mask of its filter (applied on the GPU, so a filter change doesn't
+   *  upload the points again). Empty until they're loaded. */
+  function resolvedSource(key: string, d: SourceDescriptor): ResolvedSource {
+    let columns = columnSets[columnSetKey(d)];
+    let mask = d.filter != null ? masks[maskKey(d.table, d.key, d.filter)] : null;
+    if (columns == null || mask === undefined) {
+      return {
+        key,
+        x: emptyFloat32Array,
+        y: emptyFloat32Array,
+        category: null,
+        mask: null,
+        count: 0,
+        categoryCount: 1,
+        totalCount: null,
+        maxDensity: null,
+      };
+    }
+    // Stats of the unfiltered data (so the zoom-dependent opacity and point size don't change with the filter).
+    let stats = dataStats(columns.x, columns.y, columns.category);
+    let bits = mask?.bits ?? null;
+    return {
+      key,
+      x: columns.x,
+      y: columns.y,
+      category: columns.category ?? null,
+      mask: bits,
+      count: bits != null ? (mask!.count ?? columns.x.length) : columns.x.length,
+      categoryCount: stats.categoryCount,
+      totalCount: stats.count,
+      maxDensity: stats.maxDensity,
+      yIsProjected: isGis,
+    };
+  }
+
+  let mainColumns = $derived(columnSets[columnSetKey(mainDescriptor)] ?? null);
+  let mainSource = $derived(resolvedSource("main", mainDescriptor));
+  let defaultViewportState: ViewportState | null = $derived(
+    mainColumns != null ? dataStats(mainColumns.x, mainColumns.y, mainColumns.category).defaultViewportState : null,
+  );
+
+  // The source of the view's selection clauses (the tooltip, the selection, and the range selection). Mosaic calls
+  // `reset` on clause sources when a selection is reset (e.g., filters are cleared).
+  const interactionSource = { reset: () => reset() };
+
+  // The clients that show the view's own table, and the interaction source. These are excluded from this view's own
+  // selections, so that, e.g., brushing in the view doesn't filter the view's own layers on the main table.
+  // (Layers on other tables are filtered by their own selections, which may be derived from this view's
+  // selections, e.g., through a cross-table relation: those layers then follow this view's brush.)
+  // The set is only replaced when its members change, since updating a clause re-runs other clients' queries.
+  let previousSelfClients = new Set<any>();
+  let selfClients: Set<any> = $derived.by(() => {
+    let result = new Set<any>([interactionSource]);
+    for (let [k, client] of activeMaskClients) {
+      if (neededMasks.get(k)?.table == table) {
+        result.add(client);
+      }
+    }
+    if (result.size == previousSelfClients.size && [...result].every((c) => previousSelfClients.has(c))) {
+      return previousSelfClients;
+    }
+    previousSelfClients = result;
+    return result;
+  });
+
+  let resolvedLayers: ResolvedLayer[] = $derived.by(() => {
+    let result: ResolvedLayer[] = [];
+    for (let layer of plannedLayers) {
+      let spec = layer.spec;
+      switch (spec.type) {
+        case "points":
+        case "density": {
+          let base = {
+            key: layer.key,
+            id: layer.id,
+            source: layer.source == "main" ? mainSource : resolvedSource(layer.source!, layer.descriptor!),
+            useCategory: layer.useCategory,
+          };
+          let colors: string[] | null;
+          if (layer.useCategory) {
+            // The layer's scale colors, or the component's colors for the component's category. Layers with other
+            // categories default to colors for their own number of categories (null: see the renderer).
+            let scale = spec.colorScale;
+            colors =
+              scale !== undefined
+                ? colorsOf(scale, null)
+                : isMainCategory(layer.columns)
+                  ? colorsOf(colorScale, categoryColors)
+                  : null;
+          } else {
+            let fixed = spec.color ?? color ?? categoryColors?.[0];
+            colors = [fixed ?? defaultCategoryColors(1)[0]];
+          }
+          result.push(
+            spec.type == "points"
+              ? resolvePointsLayer(spec, base, colors, config)
+              : resolveDensityLayer(spec, base, colors, config),
+          );
+          break;
+        }
+        case "labels": {
+          result.push({
+            type: "labels",
+            key: layer.key,
+            id: layer.id,
+            opacity: spec.opacity ?? null,
+            labels: spec.labels ?? null,
+            auto: spec.labels == null ? autoLabels(layer, spec) : null,
+          });
+          break;
+        }
+      }
+    }
+    return result;
+  });
+
+  /** The automatic labels of a labels layer (null if there are no columns to generate them from). */
+  function autoLabels(layer: PlannedLayer, spec: Extract<LayerSpec, { type: "labels" }>): AutoLabels | null {
+    let c = layer.columns;
+    if (!hasLabelColumns(c)) {
+      return null;
+    }
+    let stopWords = spec.stopWords ?? config?.autoLabelStopWords ?? null;
+    let densityThreshold = spec.densityThreshold ?? null;
+    let x = c.x!;
+    let y = c.y!;
+    let query = {
+      table: c.table,
+      key: c.key,
+      x,
+      y,
+      text: c.text,
+      image: c.image,
+      importance: c.importance,
+      stopWords,
+      densityThreshold,
+      filter: selectionId(layer.filter),
+    };
+    let queryKey = JSON.stringify(query);
+    // Labels that follow a filter wait for its mask, and are regenerated when it changes.
+    let mask: FilterMask | null = layer.filter != null ? (masks[maskKey(c.table, c.key, layer.filter)] ?? null) : null;
+    let ready = layer.filter == null || mask != null;
+    let requestKey = JSON.stringify([queryKey, mask?.predicateString ?? null]);
+    let currentStore = store;
+    return {
+      requestKey,
+      queryKey,
+      mergeKey: requestKey,
+      // Only unfiltered labels are persisted (filtered labels change with every filter state).
+      persistKey:
+        layer.filter == null
+          ? {
+              data: { table: c.table, x, y },
+              query: { text: c.text, image: c.image, importance: c.importance, identifier: c.key, stopWords },
+            }
+          : null,
+      densityThreshold,
+      ready,
+      loadSnapshot: async () => {
+        let [cx, cy] = await currentStore.columns(c.table, c.key, positionColumns(x, y));
+        let xs = cx as Float32Array<ArrayBuffer>;
+        let ys = cy as Float32Array<ArrayBuffer>;
+        // The viewport fits the unfiltered data, so it doesn't change with the filter.
+        let viewport = dataStats(xs, ys, null).defaultViewportState;
+        return { x: maskedArrays.get(xs, mask), y: maskedArrays.get(ys, mask), viewport };
+      },
+      queryClusterLabels: (clusters, snapshot, signal) =>
+        c.image != null && c.importance != null
+          ? queryClusterImageLabels(currentStore, c, mask, clusters)
+          : queryClusterTextLabels(currentStore, c, mask, stopWords, clusters, snapshot, signal),
+    };
+  }
+
+  /** Bind a value of the view (the tooltip or the selection) to a Mosaic Selection, while running in an effect:
+   *  the value follows the selection's value for this view, and the selection gets this view's clause
+   *  (with the view's clients excluded) when the value changes. Returns the cleanup, which clears the clause. */
+  function bindSelection<T>(
+    captured: Selection,
+    client: any,
+    getValue: () => T | null,
+    setValue: (value: T | null) => void,
+    predicate: (value: T) => any,
+  ): () => void {
+    setValue((captured.valueFor(client) ?? null) as any);
+    let listener = () => {
+      setValue((captured.valueFor(client) ?? null) as any);
+    };
+
+    let clauseClients = untrack(() => selfClients);
+    $effect(() => {
+      let value = getValue();
+      clauseClients = selfClients;
+      captured.update({
+        source: client,
+        clients: clauseClients,
+        fields: [],
+        predicate: value != null ? predicate(value) : null,
+        value: value,
+      });
+    });
+
+    captured.addEventListener("value", listener);
+    return () => {
+      captured.removeEventListener("value", listener);
+      captured.update({
+        source: client,
+        clients: clauseClients,
+        fields: [],
+        value: null,
+        predicate: null,
+      });
+    };
+  }
 
   // Tooltip
   $effect(() => {
     if (isSelection(tooltip)) {
-      let client = clientId;
-      if (client == null) {
-        return;
-      }
-      let captured = tooltip;
-      effectiveTooltip = (captured.valueFor(client) ?? null) as any;
-      let listener = () => {
-        effectiveTooltip = (captured.valueFor(client) ?? null) as any;
-      };
-
-      $effect(() => {
-        let value = effectiveTooltip;
-        let source = { x, y, category, identifier };
-        captured.update({
-          source: client,
-          clients: new Set<MosaicClient>().add(client),
-          predicate: value != null ? predicateForDataPoints(source, [value]) : null,
-          value: value,
-        });
-      });
-
-      captured.addEventListener("value", listener);
-      return () => {
-        captured.removeEventListener("value", listener);
-        captured.update({
-          source: client,
-          clients: new Set<MosaicClient>().add(client),
-          value: null,
-          predicate: null,
-        });
-      };
+      let client = interactionSource;
+      return bindSelection(
+        tooltip,
+        client,
+        () => effectiveTooltip,
+        (v) => (effectiveTooltip = v),
+        (value) => predicateForDataPoints({ x: stableX, y: stableY, category: mainCategoryIndex, identifier }, [value]),
+      );
     } else if (tooltip == null || typeof tooltip == "object") {
       effectiveTooltip = tooltip;
     } else {
@@ -480,7 +825,8 @@
   });
 
   function updateTooltip(value: DataPoint | null) {
-    if (deepEquals(tooltip, value)) {
+    // (Compared with the shown tooltip, not the prop: without a controlled `tooltip`, the prop stays null.)
+    if (deepEquals(effectiveTooltip, value)) {
       return;
     }
     effectiveTooltip = value;
@@ -490,37 +836,14 @@
   // Selection
   $effect(() => {
     if (isSelection(selection)) {
-      let client = clientId;
-      if (client == null) {
-        return;
-      }
-      let captured = selection;
-      effectiveSelection = (captured.valueFor(client) ?? null) as any;
-      let listener = () => {
-        effectiveSelection = (captured.valueFor(client) ?? null) as any;
-      };
-
-      $effect(() => {
-        let value = effectiveSelection;
-        let source = { x, y, category, identifier };
-        captured.update({
-          source: client,
-          clients: new Set<MosaicClient>().add(client),
-          predicate: value != null ? predicateForDataPoints(source, value) : null,
-          value: value,
-        });
-      });
-
-      captured.addEventListener("value", listener);
-      return () => {
-        captured.removeEventListener("value", listener);
-        captured.update({
-          source: client,
-          clients: new Set<MosaicClient>().add(client),
-          value: null,
-          predicate: null,
-        });
-      };
+      let client = interactionSource;
+      return bindSelection(
+        selection,
+        client,
+        () => effectiveSelection,
+        (v) => (effectiveSelection = v),
+        (value) => predicateForDataPoints({ x: stableX, y: stableY, category: mainCategoryIndex, identifier }, value),
+      );
     } else if (selection == null) {
       effectiveSelection = null;
     } else if (selection.length == 0) {
@@ -544,7 +867,8 @@
   });
 
   function updateSelection(value: DataPoint[] | null) {
-    if (deepEquals(selection, value)) {
+    // (Compared with the shown selection, not the prop: without a controlled `selection`, the prop stays null.)
+    if (deepEquals(effectiveSelection, value)) {
       return;
     }
     effectiveSelection = value;
@@ -553,21 +877,21 @@
 
   // Range Selection
   $effect(() => {
-    let client = clientId;
-    if (client == null) {
-      return;
-    }
+    let client = interactionSource;
     let captured = rangeSelection;
     if (captured == null) {
       return;
     }
 
+    let clauseClients = untrack(() => selfClients);
     $effect(() => {
       let value = effectiveRangeSelection;
-      let source = { x, y };
+      let source = { x: stableX, y: stableY };
+      clauseClients = selfClients;
       let clause = {
         source: client,
-        clients: new Set<MosaicClient>().add(client),
+        clients: clauseClients,
+        fields: [],
         predicate: value != null ? predicateForRangeSelection(source, value) : null,
         value: value,
       };
@@ -578,7 +902,8 @@
     return () => {
       captured.update({
         source: client,
-        clients: new Set<MosaicClient>().add(client),
+        clients: clauseClients,
+        fields: [],
         value: null,
         predicate: null,
       });
@@ -606,137 +931,170 @@
 
   // Point query
   let pointQuery = $derived(
-    new DataPointQuery(coordinator, { table, x, y, category, text, identifier, additionalFields }),
+    new DataPointQuery(coordinator, {
+      table,
+      x: stableX,
+      y: stableY,
+      category: mainCategoryIndex,
+      text: stableText,
+      identifier,
+      additionalFields,
+    }),
   );
 
   async function querySelection(px: number, py: number, unitDistance: number): Promise<DataPoint | null> {
-    return await pointQuery.queryClosestPoint(filter?.predicate?.(clientId), px, py, unitDistance);
+    return await pointQuery.queryClosestPoint(filter?.predicate?.(interactionSource as any), px, py, unitDistance);
   }
 
   async function queryPoints(identifiers: DataPointID[]): Promise<DataPoint[]> {
     return await pointQuery.queryPoints(identifiers);
   }
 
-  // Cluster Labels
-  async function queryClusterLabels(clusters: Rectangle[][]): Promise<(LabelContent | null)[]> {
-    // If we have image + importance columns, query for representative images
-    if (image != null && importance != null) {
-      return await queryClusterImageLabels(clusters);
+  // ---------------------------------------------------------------------------------------------------------------
+  // Cluster labels
+
+  /** A key as a SQL literal (BIGINT keys beyond the safe integer range are cast from strings). */
+  function keyLiteral(value: any): SQL.ExprNode {
+    value = normalizeKey(value);
+    if (typeof value == "bigint") {
+      return SQL.cast(SQL.literal(String(value)), "HUGEINT");
     }
-    // Otherwise fall back to text summarization
-    if (text == null) {
+    return SQL.literal(value);
+  }
+
+  /** Whether any position in [start, end) is set in a mask (always true without a mask). */
+  function maskHasAny(mask: FilterMask | null, start: number, end: number): boolean {
+    return mask == null || mask.bits == null || bitsetAny(mask.bits, start, end);
+  }
+
+  /** Text labels: the text of the rows (matching the mask) is queried in chunks of keys, and positioned with the
+   *  loaded x and y columns (so x and y aren't queried again). */
+  async function queryClusterTextLabels(
+    currentStore: TableStore,
+    c: LayerColumns,
+    mask: FilterMask | null,
+    stopWords: string[] | null,
+    clusters: Rectangle[][],
+    snapshot: LabelSnapshot,
+    signal?: AbortSignal,
+  ): Promise<(LabelContent | null)[]> {
+    if (c.text == null) {
       return clusters.map(() => null);
     }
-    // Create text summarizer (in the worker)
-    let summarizer = await textSummarizerCreate({
-      regions: clusters,
-      stopWords: config?.autoLabelStopWords ?? null,
-    });
-    // Add text data to the summarizer
-    let start = 0;
-    let chunkSize = 10000;
+    let index: KeyIndex = await currentStore.keyIndex(c.table, c.key);
+    let [cx, cy] = await currentStore.columns(c.table, c.key, positionColumns(c.x!, c.y!));
+    let keyExpr = await currentStore.keyExpressionOf(c.table, c.key);
+    let summarizer = await textSummarizerCreate({ regions: clusters, stopWords: stopWords });
     let lastAdd: Promise<unknown> | null = null;
-    while (true) {
-      let r = await coordinator.query(
-        SQL.Query.from(table)
-          .select({ x: SQL.column(x), y: SQL.column(y), text: SQL.column(text) })
-          .offset(start)
-          .limit(chunkSize),
-      );
-      let data = {
-        x: r.getChild("x").toArray(),
-        y: r.getChild("y").toArray(),
-        text: r.getChild("text").toArray(),
-      };
+    try {
+      for (let chunk of index.chunks(50000)) {
+        // Stop scanning the text of a cancelled generation.
+        signal?.throwIfAborted();
+        if (!maskHasAny(mask, chunk.start, chunk.end)) {
+          continue;
+        }
+        let r: any = await coordinator.query(
+          chunkQuery(
+            c.table,
+            keyExpr,
+            { text: fieldExpr(c.text) },
+            keyLiteral(chunk.low),
+            keyLiteral(chunk.high),
+            mask?.predicate,
+          ),
+        );
+        let keys = r.getChild("k").toArray();
+        let texts = r.getChild("text").toArray();
+        let xs = new Float32Array(keys.length);
+        let ys = new Float32Array(keys.length);
+        for (let i = 0; i < keys.length; i++) {
+          let p = index.positionOf(keys[i]);
+          xs[i] = p >= 0 ? cx[p] : NaN;
+          ys[i] = p >= 0 ? (isGis ? Viewport.unprojectLat(cy[p]) : cy[p]) : NaN;
+        }
+        if (lastAdd != null) {
+          await lastAdd;
+        }
+        lastAdd = textSummarizerAdd(summarizer, { x: xs, y: ys, text: texts });
+      }
       if (lastAdd != null) {
         await lastAdd;
       }
-      lastAdd = textSummarizerAdd(summarizer, data);
-      if (r.getChild("text").length < chunkSize) {
-        break;
-      }
-      start += chunkSize;
+      let summarizeResult = await textSummarizerSummarize(summarizer);
+      return summarizeResult.map((words) => {
+        if (words.length == 0) {
+          return null;
+        } else if (words.length > 2) {
+          return words.slice(0, 2).join("-") + "-\n" + words.slice(2).join("-");
+        } else {
+          return words.join("-");
+        }
+      });
+    } finally {
+      await textSummarizerDestroy(summarizer);
     }
-    if (lastAdd != null) {
-      await lastAdd;
-    }
-    let summarizeResult = await textSummarizerSummarize(summarizer);
-    await textSummarizerDestroy(summarizer);
-
-    return summarizeResult.map((words) => {
-      if (words.length == 0) {
-        return null;
-      } else if (words.length > 2) {
-        return words.slice(0, 2).join("-") + "-\n" + words.slice(2).join("-");
-      } else {
-        return words.join("-");
-      }
-    });
   }
 
-  async function queryClusterImageLabels(clusters: Rectangle[][]): Promise<(LabelContent | null)[]> {
-    if (image == null || importance == null || identifier == null) {
-      return [];
+  /** Image labels: a representative row of each cluster by importance (from the loaded columns), then the images
+   *  of those rows. */
+  async function queryClusterImageLabels(
+    currentStore: TableStore,
+    c: LayerColumns,
+    mask: FilterMask | null,
+    clusters: Rectangle[][],
+  ): Promise<(LabelContent | null)[]> {
+    let { image, importance } = c;
+    if (image == null || importance == null) {
+      return clusters.map(() => null);
     }
-    let idColumn = identifier;
+    let index: KeyIndex = await currentStore.keyIndex(c.table, c.key);
+    let [cx, cy, ci] = await currentStore.columns(c.table, c.key, [
+      ...positionColumns(c.x!, c.y!),
+      { expr: fieldExpr(importance), type: "float64" },
+    ]);
+    let keyExpr = await currentStore.keyExpressionOf(c.table, c.key);
 
     let output: ({ image: string; width: number; height: number; x: number; y: number } | null)[] = clusters.map(
       () => null,
     );
     let summarizer = new ImageSummarizer({ regions: clusters });
-
-    let normId = (v: any) => (typeof v == "bigint" ? Number(v) : v);
-
-    // Stream the points from the database in chunks so we neither pull every
-    // column at once nor block the main thread for too long.
-    let start = 0;
-    let chunkSize = 10000;
-    while (true) {
-      let r = await coordinator.query(
-        SQL.Query.from(table)
-          .select({
-            x: SQL.sql`${SQL.column(x)}::DOUBLE`,
-            y: SQL.sql`${SQL.column(y)}::DOUBLE`,
-            importance: SQL.sql`${SQL.column(importance)}::DOUBLE`,
-            id: SQL.column(idColumn),
-          })
-          .offset(start)
-          .limit(chunkSize),
-      );
-      let ids = r.getChild("id").toArray();
-      summarizer.add({
-        x: r.getChild("x").toArray(),
-        y: r.getChild("y").toArray(),
-        importance: r.getChild("importance").toArray(),
-        id: ids,
-      });
-      if (ids.length < chunkSize) {
-        break;
+    let positions = maskPositions(mask);
+    let unprojectY = (arr: ArrayLike<number>) => {
+      if (!isGis) return arr;
+      let out = new Float32Array(arr.length);
+      for (let i = 0; i < arr.length; i++) {
+        out[i] = Viewport.unprojectLat(arr[i]);
       }
-      start += chunkSize;
+      return out;
+    };
+    if (positions == null) {
+      summarizer.add({ x: cx, y: unprojectY(cy), importance: ci, id: index.keys });
+    } else {
+      let pick = <T extends ArrayLike<any>>(values: T) => Array.from(positions!, (p) => values[p]);
+      summarizer.add({
+        x: pick(cx),
+        y: isGis ? Array.from(positions!, (p) => Viewport.unprojectLat(cy[p])) : pick(cy),
+        importance: pick(ci),
+        id: pick(index.keys),
+      });
     }
     let winners = summarizer.summarize();
-    let winnerIds = Array.from(new Set(winners.filter((w) => w != null).map((w) => normId(w!.id))));
-    let idToImage = new Map<any, any>();
-    if (winnerIds.length > 0) {
-      let r = await coordinator.query(
-        SQL.Query.from(table)
-          .select({ id: SQL.column(idColumn), image: SQL.column(image) })
-          .where(
-            SQL.isIn(
-              SQL.column(idColumn),
-              winnerIds.map((v) => SQL.literal(v)),
-            ),
-          ),
+    let winnerKeys = Array.from(new Set(winners.filter((w) => w != null).map((w) => normalizeKey(w!.id))));
+    let keyToImage = new Map<any, any>();
+    if (winnerKeys.length > 0) {
+      let r: any = await coordinator.query(
+        SQL.Query.from(c.table)
+          .select({ k: keyExpr, image: fieldExpr(image) })
+          .where(SQL.isIn(keyExpr, winnerKeys.map(keyLiteral))),
       );
       for (let row of r) {
-        idToImage.set(normId(row.id), row.image);
+        keyToImage.set(normalizeKey(row.k), row.image);
       }
     }
     for (let regionId = 0; regionId < winners.length; regionId++) {
       let winner = winners[regionId];
       if (winner == null) continue;
-      let bestImage = idToImage.get(normId(winner.id));
+      let bestImage = keyToImage.get(normalizeKey(winner.id));
       if (bestImage == null) continue;
       let dataUrl = imageToDataUrl(bestImage);
       if (dataUrl == null) continue;
@@ -773,24 +1131,12 @@
   pixelRatio={pixelRatio ?? 2}
   theme={theme}
   config={config}
-  data={{
-    x: xData,
-    y: yData,
-    xPacked: xPackedData,
-    yPacked: yPackedData,
-    coordsBoundsX: coordsBoundsX,
-    coordsBoundsY: coordsBoundsY,
-    category: categoryData,
-  }}
-  yIsAlreadyMercator={yIsAlreadyMercator}
-  totalCount={totalCount}
-  maxDensity={maxDensity}
-  categoryCount={categoryColors != null && categoryColors.length > 1 ? categoryColors.length : categoryCount}
-  categoryColors={categoryColors}
+  layers={resolvedLayers}
+  pointCount={mainSource.count}
+  categoryCount={mainSource.categoryCount}
+  categoryColors={mainColors}
   defaultViewportState={defaultViewportState}
   querySelection={querySelection}
-  queryClusterLabels={queryClusterLabels}
-  labels={labels}
   customTooltip={customTooltip}
   customOverlay={customOverlay}
   tooltip={effectiveTooltip}
@@ -804,6 +1150,6 @@
     effectiveRangeSelection = v;
     onRangeSelection?.(v);
   }}
+  onLayerValues={onLayerValues}
   cache={cache}
-  cacheIdentifier={{ table, x, y, text }}
 />

@@ -3,7 +3,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { pointDrawChunkSize } from "../../component/src/lib/webgpu_renderer/draw_points.js";
-import { runUnpack } from "../../component/src/lib/webgpu_renderer/unpack.js";
 import { record, summary } from "../../component/src/lib/embedding_view/perf_recorder.js";
 import {
   destroyGPUResource,
@@ -148,51 +147,6 @@ describe("GPU resource destruction", () => {
       });
       expect(summary()?.count).toBe(1);
       expect(summary()?.gpu.count).toBe(0);
-    });
-
-    it.each(["completed", "lost"])("releases unpack staging safely when the GPU is %s", async (outcome) => {
-      const { device, createBuffer, drain, loss } = mockDevice();
-      vi.stubGlobal("GPUBufferUsage", { STORAGE: 128, UNIFORM: 64, COPY_DST: 8 });
-      const buffers: GPUBuffer[] = [];
-      createBuffer.mockImplementation((descriptor) => {
-        const buffer = {
-          getMappedRange: () => new ArrayBuffer(descriptor.size),
-          unmap: vi.fn(),
-          destroy: vi.fn(),
-        } as GPUBuffer;
-        buffers.push(buffer);
-        return buffer;
-      });
-      device.createBindGroup = vi.fn().mockReturnValue({});
-      device.createCommandEncoder = vi.fn().mockReturnValue({
-        beginComputePass: () => ({
-          setPipeline: vi.fn(),
-          setBindGroup: vi.fn(),
-          dispatchWorkgroups: vi.fn(),
-          end: vi.fn(),
-        }),
-        finish: vi.fn(),
-      });
-      device.queue.submit = vi.fn();
-      const unpack = runUnpack(
-        device,
-        {} as GPUComputePipeline,
-        {} as GPUBindGroupLayout,
-        new Uint32Array([0, 4_294_967_295]),
-        {} as GPUBuffer,
-        { min: 0, max: 1 },
-      );
-      if (outcome === "completed") {
-        drain.resolve();
-        await expect(unpack).resolves.toBeUndefined();
-      } else {
-        loss.resolve(lostInfo());
-        await expect(unpack).rejects.toThrow("WebGPU device was lost");
-      }
-      expect(buffers).toHaveLength(2);
-      for (const buffer of buffers) {
-        expect(buffer.destroy).toHaveBeenCalledTimes(outcome === "completed" ? 1 : 0);
-      }
     });
   });
 

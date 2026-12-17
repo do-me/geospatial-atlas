@@ -3,6 +3,33 @@
 import { type Matrix3 } from "./matrix.js";
 import type { Point, ViewportState } from "./utils.js";
 
+export const MAX_MERCATOR_LAT = 85.05112878;
+
+const projectedLatCache = new WeakMap<Float32Array<ArrayBuffer>, Float32Array<ArrayBuffer>>();
+
+/** Mercator-project a latitude Float32Array (cached by array identity). */
+export function projectLatArray(inY: Float32Array<ArrayBuffer>): Float32Array<ArrayBuffer> {
+  const cached = projectedLatCache.get(inY);
+  if (cached != null) {
+    return cached;
+  }
+  const n = inY.length;
+  const y = new Float32Array(n);
+  const PI4 = Math.PI / 4;
+  const PI180 = Math.PI / 180;
+  const RAD_DEG = 180 / Math.PI;
+  const log = Math.log;
+  const tan = Math.tan;
+  for (let i = 0; i < n; i++) {
+    let lat = inY[i];
+    if (lat > MAX_MERCATOR_LAT) lat = MAX_MERCATOR_LAT;
+    else if (lat < -MAX_MERCATOR_LAT) lat = -MAX_MERCATOR_LAT;
+    y[i] = log(tan(PI4 + lat * PI180 * 0.5)) * RAD_DEG;
+  }
+  projectedLatCache.set(inY, y);
+  return y;
+}
+
 export class Viewport {
   private viewport: ViewportState;
   private width: number;
@@ -24,7 +51,8 @@ export class Viewport {
   }
 
   static projectLat(lat: number): number {
-    const latRad = (lat * Math.PI) / 180;
+    const clamped = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+    const latRad = (clamped * Math.PI) / 180;
     return (Math.log(Math.tan(Math.PI / 4 + latRad / 2)) * 180) / Math.PI;
   }
 

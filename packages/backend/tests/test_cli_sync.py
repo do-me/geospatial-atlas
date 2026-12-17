@@ -72,6 +72,34 @@ def test_graph_metrics_are_not_silently_skipped_by_gis_fast_path(
     assert len(dataset) == 3
 
 
+def test_category_and_labels_reach_fast_path_metadata(tmp_path, monkeypatch):
+    path = tmp_path / "points.parquet"
+    pd.DataFrame({"lon": [1.0, 2.0], "lat": [3.0, 4.0], "kind": ["a", "b"]}).to_parquet(
+        path
+    )
+    make_server = Mock()
+    monkeypatch.setattr("embedding_atlas.server.make_server", make_server)
+    monkeypatch.setattr("uvicorn.run", Mock())
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            str(path),
+            "--category",
+            "kind",
+            "--labels",
+            "disabled",
+            "--point-size",
+            "3.5",
+            "--no-auto-port",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    props = make_server.call_args.args[0].metadata["props"]
+    assert props["defaultChartsConfig"] == {"embedding": {"data": {"category": "kind"}}}
+    assert props["embeddingViewConfig"]["autoLabelEnabled"] is False
+    assert props["embeddingViewConfig"]["pointSize"] == 3.5
+
+
 def test_legacy_pagerank_import_uses_guarded_graph_metrics():
     from embedding_atlas.pagerank import knn_to_edges as legacy_knn_to_edges
 

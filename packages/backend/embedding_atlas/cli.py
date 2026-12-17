@@ -17,7 +17,7 @@ import uvicorn
 
 from .cache import sha256_hexdigest
 from .data_source import DataSource
-from .options import make_embedding_atlas_props
+from .options import LABELS_KEYWORDS, make_embedding_atlas_props
 from .server import make_server
 from .utils import (
     apply_logging_config,
@@ -350,11 +350,16 @@ def _try_fast_load(
             try:
                 from .fast_load import quote_ident
 
-                row = result.connection.sql(
-                    f"SELECT MIN({quote_ident(new_x)}), MAX({quote_ident(new_x)}), "
-                    f"MIN({quote_ident(new_y)}), MAX({quote_ident(new_y)}) "
-                    f"FROM {quote_ident(result.table)}"
-                ).fetchone()
+                rows = (
+                    result.connection.sql(
+                        f"SELECT MIN({quote_ident(new_x)}), MAX({quote_ident(new_x)}), "
+                        f"MIN({quote_ident(new_y)}), MAX({quote_ident(new_y)}) "
+                        f"FROM {quote_ident(result.table)}"
+                    )
+                    .limit(1)
+                    .fetchall()
+                )
+                row = rows[0] if rows else None
                 if row is not None and all(v is not None for v in row):
                     x_min, x_max, y_min, y_max = (float(v) for v in row)
                     if x_max > x_min:
@@ -376,6 +381,10 @@ def _run_fast_path(
     enable_mcp: bool,
     cors,
     duckdb_uri: str,
+    point_size: float | None,
+    category: str | None,
+    stop_words: list[str] | None,
+    labels: list[dict] | str | None,
     initial_state: dict | None,
 ):
     """Serve the pre-populated DuckDB connection via FastAPI+uvicorn.
@@ -392,8 +401,6 @@ def _run_fast_path(
     con = fast_connection.connection
     # ``fast_load_parquet`` already provisioned a stable per-row id by
     # projecting the parquet reader's ``file_row_number`` virtual column.
-    # No ALTER TABLE / UPDATE needed — and importantly cannot be done on
-    # a view, which is what the loader now produces.
     id_col = fast_connection.id_column
 
     props = make_embedding_atlas_props(
@@ -402,102 +409,13 @@ def _run_fast_path(
         y=fast_connection.y_column,
         neighbors=None,
         text=None,
-        point_size=None,
-        stop_words=None,
-        labels=None,
+        point_size=point_size,
+        category=category,
+        stop_words=stop_words,
+        labels=labels,
         is_gis=True,
         initial_state=initial_state,
     )
-    # Wire-packing strategy depends on row count:
-    #
-    # row_count <= 200 M  → f32 wire (Path C). ~2 m precision at the
-    #   equator (sub-pixel at any zoom). 9 B/point. For 200 M rows that
-    #   is 1.8 GB on the wire — under V8's hard 2 GB ArrayBuffer cap that
-    #   ``mosaic-core``'s ``response.arrayBuffer()`` allocation depends on.
-    #
-    # row_count > 200 M  → u32 wire (Path A: precomputed __x_u32__ /
-    #   __y_u32__ columns from ``fast_load_parquet``). 9 B/point with a
-    #   category column, 8 B/point without — same on-the-wire size as
-    #   f32, so this path is selected for the *quantisation* it enables
-    #   (zero per-row cast in SQL, GPU-side u32→f32 unpack instead of
-    #   a JS-side Float32Array allocation), not for wire savings. u32
-    #   precision at the eubucco 40°-lon span is ~1.5 cm per step —
-    #   sub-pixel at any zoom, including the street-level views where
-    #   the prior u16 path produced a visible quantization grid.
-    #
-    #   The 322 M eubucco file has no category column, so the wire is
-    #   2.6 GB. Modern V8/Chrome handle this above the historic 2 GB
-    #   ceiling on 64-bit hosts; if a future dataset trips it we'll
-    #   either split into per-axis queries or enable Arrow IPC zstd
-    #   compression server-side (the sort key is __x_u32__,__y_u32__,
-    #   so adjacent rows have tiny deltas — zstd squashes the wire to
-    #   ~10 % of raw u32).
-    #
-    # In BOTH cases we advertise ``viewportHint`` so ``queryApproximateDensity``
-    # skips its 5 s ``APPROX_QUANTILE + STDDEV`` round trip on cold load.
-    LARGE_ROW_THRESHOLD = 200_000_000
-    is_very_large = fast_connection.row_count > LARGE_ROW_THRESHOLD
-    if (
-        fast_connection.x_bounds is not None
-        and fast_connection.y_bounds is not None
-        and "data" in props
-        and "projection" in props["data"]
-    ):
-        x_min, x_max = fast_connection.x_bounds
-        y_min, y_max = fast_connection.y_bounds
-        props["data"]["projection"]["viewportHint"] = {
-            "centerX": 0.5 * (x_min + x_max),
-            "centerY": 0.5 * (y_min + y_max),
-            "rangeX": x_max - x_min,
-            "rangeY": y_max - y_min,
-            "rowCount": fast_connection.row_count,
-        }
-        if is_very_large:
-            # Trigger Path A in EmbeddingViewMosaic: pre-quantized cols,
-            # zero per-row arithmetic in the SQL. When the loader produced
-            # a Mercator-packed y column, use that — saves ~5.9 s of JS
-            # Mercator on 322 M rows by pushing the projection into DuckDB
-            # at view-definition time.
-            use_merc_y = (
-                fast_connection.quantised_merc_y_column is not None
-                and fast_connection.merc_y_bounds is not None
-            )
-            if use_merc_y:
-                merc_y_min, merc_y_max = fast_connection.merc_y_bounds
-                props["data"]["projection"]["bounds"] = {
-                    "x": [x_min, x_max],
-                    "y": [merc_y_min, merc_y_max],
-                }
-            else:
-                props["data"]["projection"]["bounds"] = {
-                    "x": [x_min, x_max],
-                    "y": [y_min, y_max],
-                }
-            if (
-                fast_connection.quantised_x_column is not None
-                and fast_connection.quantised_y_column is not None
-            ):
-                y_packed_col = (
-                    fast_connection.quantised_merc_y_column
-                    if use_merc_y
-                    else fast_connection.quantised_y_column
-                )
-                # API field names ``x_u16``/``y_u16`` are kept as opaque
-                # identifiers — they originated when the wire was u16 and
-                # are now u32 column references. The viewer treats them
-                # as "the precomputed packed column"; the bit width is
-                # implied by the typed-array class that arrives over the
-                # wire (Uint32Array post-migration).
-                props["data"]["projection"]["precomputed"] = {
-                    "x_u16": fast_connection.quantised_x_column,
-                    "y_u16": y_packed_col,
-                    "y_is_mercator": use_merc_y,
-                }
-            # Tell the browser to skip the deferred density refinement
-            # (which is a 200 s+ APPROX_QUANTILE on 322 M rows). The
-            # ``viewportHint`` is good enough — sub-percent error in the
-            # density colour ramp is invisible at continental zoom.
-            props["data"]["projection"]["viewportHint"]["skipDeferredRefine"] = True
     metadata = {"props": props}
     identifier = sha256_hexdigest(
         [__version__, [fast_connection.table], metadata], scope="DataSource"
@@ -516,54 +434,26 @@ def _run_fast_path(
                 domain.strip() for domain in cors.split(",") if domain.strip()
             ]
 
-    # Pre-warm the scatter query — this is the single biggest cold-load
-    # round trip on the GIS fast path (~3-4 s for 75 M rows). The viewer
-    # builds the SQL via Mosaic from these exact columns and casts; we
-    # mirror that string here so the cache hit is byte-identical when the
-    # browser fires its first scatter request. The prewarm thread runs
-    # in parallel with uvicorn startup + JS bundle download, so the user
-    # doesn't pay any extra wall time.
+    # Pre-warm the initial TableStore scatter query so the browser's first
+    # request hits the server Arrow cache. Matches Mosaic SQL from TableStore.load().
     x_col = fast_connection.x_column
     y_col = fast_connection.y_column
     is_gis = props.get("data", {}).get("projection", {}).get("isGis", False)
-    # Mirror the wire-packing path the browser actually uses so the
-    # cache key is byte-identical and the prewarm hits.
-    if is_very_large and "precomputed" in props.get("data", {}).get("projection", {}):
-        # Path A — precomputed u32 columns, no per-row arithmetic.
-        precomputed = props["data"]["projection"]["precomputed"]
-        prewarm_sql = (
-            f'SELECT "{precomputed["x_u16"]}" AS "x", '
-            f'"{precomputed["y_u16"]}" AS "y" '
-            f'FROM "{fast_connection.table}"'
-        )
-    elif is_very_large and "bounds" in props.get("data", {}).get("projection", {}):
-        # Path B — on-the-fly UINTEGER cast (fallback when precomputed
-        # cols weren't generated).
-        x_min, x_max = fast_connection.x_bounds
-        y_min, y_max = fast_connection.y_bounds
-        U32_MAX = 4_294_967_295
-        x_scale = U32_MAX / (x_max - x_min)
-        y_scale = U32_MAX / (y_max - y_min)
-        prewarm_sql = (
-            f"SELECT "
-            f'((COALESCE("{x_col}", {x_min}) - {x_min}) * {x_scale})::UINTEGER AS "x", '
-            f'((COALESCE("{y_col}", {y_min}) - {y_min}) * {y_scale})::UINTEGER AS "y" '
-            f'FROM "{fast_connection.table}"'
-        )
-    elif is_gis:
-        # Path C with GIS — server-side Mercator on f32 wire.
-        prewarm_sql = (
-            f'SELECT "{x_col}"::FLOAT AS "x", '
-            f'(LN(TAN(PI()/4 + "{y_col}" * PI() / 360))*180/PI())::FLOAT AS "y" '
-            f'FROM "{fast_connection.table}"'
+    if is_gis:
+        y_expr = (
+            f'((LN(TAN(PI()/4 + LEAST(GREATEST("{y_col}", -85.05112878), 85.05112878) '
+            f"* PI() / 360)) * 180 / PI()))::FLOAT"
         )
     else:
-        # Path C non-GIS — plain f32 cast.
-        prewarm_sql = (
-            f'SELECT "{x_col}"::FLOAT AS "x", '
-            f'"{y_col}"::FLOAT AS "y" '
-            f'FROM "{fast_connection.table}"'
-        )
+        y_expr = f'("{y_col}")::FLOAT'
+    prewarm_queries = (
+        [
+            f'SELECT "{id_col}" AS "k", ("{x_col}")::FLOAT AS "c0", {y_expr} AS "c1" '
+            f'FROM "{fast_connection.table}" ORDER BY "{id_col}"'
+        ]
+        if category is None
+        else None
+    )
 
     app = make_server(
         data_source,
@@ -576,7 +466,7 @@ def _run_fast_path(
         materialise_thread=fast_connection.materialise_thread,
         materialise_table=fast_connection.materialise_table,
         materialise_error=fast_connection.materialise_error,
-        prewarm_arrow_queries=[prewarm_sql],
+        prewarm_arrow_queries=prewarm_queries,
     )
 
     new_port = (
@@ -777,14 +667,14 @@ def _run_fast_path(
     "Wrap an expression in UNNEST(...) when the key is list-valued (e.g. a list/struct-list column). "
     "NAME must match a --table NAME. "
     "Example: --table-relation features "
-    "'mainKey=UNNEST(list_transform(features, s -> s.feature));key=feature'. "
+    "'mainKey=UNNEST(list_transform(features, lambda __el: __el.feature));key=feature'. "
     "Can be specified multiple times.",
 )
 @click.option(
     "--duckdb",
     type=str,
     default="server",
-    help="DuckDB connection mode: 'wasm' (run in browser), 'server' (run on this server), or URI (e.g., 'ws://localhost:3000').",
+    help="DuckDB connection mode: 'wasm' (run in browser), 'server' (run on this server), or the URI of a remote server that accepts Mosaic REST queries (starting with 'http://' or 'https://').",
 )
 @click.option(
     "--host",
@@ -838,6 +728,12 @@ def _run_fast_path(
     help="Size of points in the embedding view (default: automatically calculated based on density).",
 )
 @click.option(
+    "--category",
+    type=str,
+    default=None,
+    help="Column name to color points by category in the default embedding view.",
+)
+@click.option(
     "--stop-words",
     type=str,
     default=None,
@@ -847,7 +743,9 @@ def _run_fast_path(
     "--labels",
     type=str,
     default=None,
-    help="Path to a file containing labels for the embedding view. The file should be a table with columns 'x', 'y', 'text', and optionally 'level' and 'priority'",
+    help="Labels for the embedding view: 'automatic' (default) to generate labels automatically, 'disabled' to disable automatic labels, "
+    "or a path to a file containing labels. The file should be a table with columns 'x', 'y', 'content' (the label text), and optionally 'level' and 'priority'; "
+    'the embedding view shows these labels instead of automatically generated labels. This determines the labels of embedding views without explicit layers, and of the default labels layer (e.g., in the layer presets); labels layers can refer to the provided labels as "$labels".',
 )
 @click.option(
     "--state",
@@ -907,6 +805,7 @@ def main(
     export_metadata: dict | None,
     with_modules: list[str] | None,
     point_size: float | None,
+    category: str | None,
     stop_words: str | None,
     labels: str | None,
     initial_state: dict | None,
@@ -922,7 +821,16 @@ def main(
     # let DuckDB read the parquet + extract coordinates with ST_X/ST_Y.
     # On large files (75M+ rows) this takes ~5 s instead of 10+ minutes.
     fast_connection = None
-    if not (compute_degree or compute_kcore or compute_clustering):
+    if not (
+        compute_degree
+        or compute_kcore
+        or compute_clustering
+        or extra_tables
+        or export_application
+        or neighbors_column
+        or pagerank_column
+        or features
+    ):
         fast_connection = _try_fast_load(
             inputs=list(inputs),
             splits=list(split) if split else [],
@@ -937,6 +845,18 @@ def main(
             duckdb_uri=duckdb,
         )
     if fast_connection is not None:
+        stop_words_resolved = None
+        if stop_words is not None:
+            stop_words_df = load_pandas_data(stop_words)
+            stop_words_resolved = stop_words_df["word"].to_list()
+
+        labels_resolved = None
+        if labels in LABELS_KEYWORDS:
+            labels_resolved = labels
+        elif labels is not None:
+            labels_df = load_pandas_data(labels)
+            labels_resolved = labels_df.to_dict("records")
+
         return _run_fast_path(
             fast_connection=fast_connection,
             static=static,
@@ -946,6 +866,10 @@ def main(
             enable_mcp=enable_mcp,
             cors=cors,
             duckdb_uri=duckdb,
+            point_size=point_size,
+            category=category,
+            stop_words=stop_words_resolved,
+            labels=labels_resolved,
             initial_state=initial_state,
         )
 
@@ -1099,7 +1023,9 @@ def main(
         stop_words_resolved = stop_words_df["word"].to_list()
 
     labels_resolved = None
-    if labels is not None:
+    if labels in LABELS_KEYWORDS:
+        labels_resolved = labels
+    elif labels is not None:
         labels_df = load_pandas_data(labels)
         labels_resolved = labels_df.to_dict("records")
 
@@ -1178,6 +1104,7 @@ def main(
         image=image,
         features=features,
         point_size=point_size,
+        category=category,
         stop_words=stop_words_resolved,
         labels=labels_resolved,
         is_gis=is_gis,

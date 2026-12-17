@@ -94,10 +94,6 @@ function installGpuErrorObservability(device: GPUDevice, meta: { useF16: boolean
   if (typeof window === "undefined") return;
   if (!Array.isArray(window.__atlasGpuErrors)) window.__atlasGpuErrors = [];
   window.__atlasGpuDeviceInfo = { ...meta, t: performance.now() };
-  // ``uncapturederror`` is the per-validation/OOM event channel — without
-  // this listener every WebGPU error is silently swallowed and we only
-  // see the downstream Metal "ignored submissions" cascade in stderr,
-  // with no clue about the original triggering error.
   device.addEventListener("uncapturederror", (ev) => {
     const e = (ev as GPUUncapturedErrorEvent).error;
     const rec: AtlasGpuErrorRecord = {
@@ -177,15 +173,13 @@ export async function destroyGPUResource(device: GPUDevice, resource: GPUBuffer 
   if (lifetime.lost) return;
   try {
     await waitForGPUQueue(device);
-    // Device loss already releases native resources; calling destroy on
-    // their invalid Dawn instance can itself throw during GPU recovery.
     if (!lifetime.lost) resource.destroy();
   } catch (error) {
     if (!lifetime.lost) console.warn("[atlas-gpu] Resource cleanup failed:", error);
   }
 }
 
-function correctedBufferSize(size: number): number {
+export function correctedBufferSize(size: number): number {
   if (size == 0) {
     size = 4;
   }
@@ -309,4 +303,14 @@ export function gpuTexture(
     };
   }
   return state.texture;
+}
+
+/** The threads per row of `dispatch2D` (256 workgroups of 256 threads): a thread's index is `id.y * 65536 + id.x`. */
+export const DISPATCH_2D_STRIDE = 65536;
+
+/** The workgroups of a dispatch of `count` threads in workgroups of 256 (at least one workgroup): one row of up to 256
+ *  workgroups, or rows of 256 (see `DISPATCH_2D_STRIDE`). */
+export function dispatch2D(count: number): [number, number] {
+  let workgroups = Math.ceil(count / 256);
+  return workgroups <= 256 ? [Math.max(1, workgroups), 1] : [256, Math.ceil(count / DISPATCH_2D_STRIDE)];
 }

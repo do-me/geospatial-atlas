@@ -4,71 +4,107 @@ import { Dataflow, DataflowNode, DataflowValue } from "@embedding-atlas/utils";
 
 import { defaultCategoryColors, parseColorNormalizedRgb } from "../colors.js";
 import {
-  matrix3_identity,
   matrix3_inverse,
   matrix3_matrix_mul_matrix,
   matrix3_vector_mul_matrix,
   type Matrix3,
+  type Vector2,
   type Vector4,
 } from "../matrix.js";
 import type { Point, ViewportState } from "../utils.js";
 import { Viewport } from "../viewport_utils.js";
+import {
+  makeSortPipelines,
+  SORT_GRID,
+  maskWords,
+  compactPoints,
+  uploadPoints,
+  uploadSortedPoints,
+  type PointGrid,
+  type SortedPointBuffers,
+  type SortPipelines,
+} from "./sort_points.js";
 import { makeModuleUniforms, type ModuleUniforms } from "./uniforms.js";
-import { gpuBuffer, gpuBufferData, gpuTexture } from "./utils.js";
+import { gpuBuffer } from "./utils.js";
 
 import { makeAccumulateCommand } from "./accumulate.js";
-import { makeBindGroups } from "./bind_groups.js";
-import { makeDownsampleCommand, makeDownsampleResources, type DownsampleConfig } from "./downsample.js";
+import { makeBindGroupLayouts, makeBindGroups, type BindGroupLayouts } from "./bind_groups.js";
+import { makeDownsampleCommand, makeDownsampleResources } from "./downsample.js";
 import { makeDrawDensityMapCommand } from "./draw_density_map.js";
-import {
-  makeDrawPointsCommand,
-  makeDrawPointsCompactedCommand,
-  makeDrawPointsDownsampledCommand,
-  pointDrawChunkSize,
-} from "./draw_points.js";
+import { beginLayerPass, makeFramebufferTextures, type FramebufferTextures } from "./framebuffer.js";
+import { makeChunkIndexBuffer, makeDrawPointsCommand, makeDrawPointsDownsampledCommand } from "./draw_points.js";
 import { makeGammaCorrectionCommand } from "./gamma_correction.js";
 import { makeGaussianBlurCommand } from "./gaussian_blur.js";
 import { kdeConfig } from "./kde_config.js";
-import { makeUnpackPipeline, runUnpack, type UnpackPipeline } from "./unpack.js";
 
 import programCode from "./program.wgsl?raw";
 
-export type RenderMode = "points" | "density";
-
-export interface EmbeddingRendererProps {
-  mode: RenderMode;
-  colorScheme: "light" | "dark";
-
+/** A data source (point coordinates and categories) uploaded to the GPU. Sources can be shared by multiple layers. */
+export interface RendererSource {
   x: Float32Array<ArrayBuffer>;
   y: Float32Array<ArrayBuffer>;
-  /** Optional u32-packed coordinate input. When set, `x`/`y` are ignored. */
-  xPacked?: Uint32Array<ArrayBuffer> | null;
-  yPacked?: Uint32Array<ArrayBuffer> | null;
-  coordsBoundsX?: [number, number] | null;
-  coordsBoundsY?: [number, number] | null;
   category: Uint8Array<ArrayBuffer> | null;
+  /** The points to draw, as a bitset (bit i % 32 of word i / 32 for point i), or null (or absent) to draw all of them.
+   *  Changing the mask doesn't upload the points again: it's applied on the GPU. */
+  mask?: Uint32Array | null;
+}
+
+/** A layer drawn by the renderer. */
+export interface RendererLayer {
+  /** A unique key for the layer. GPU resources are reused across updates with the same key. */
+  key: string;
+  type: "points" | "density";
+  /** The key of the source in `EmbeddingRendererProps.sources`. */
+  source: string;
 
   categoryCount: number;
   categoryColors: string[] | null;
-  viewportX: number;
-  viewportY: number;
-  viewportScale: number;
+
   pointSize: number;
   pointAlpha: number;
   pointsAlpha: number;
+
   densityScaler: number;
-  densityBandwidth: number;
   densityQuantizationStep: number;
   densityAlpha: number;
   contoursAlpha: number;
+
+  /** Approximate maximum points to render. null/Infinity = no limit. */
+  downsampleMaxPoints: number | null;
+  /** Density weight for downsampling (0-10). */
+  downsampleDensityWeight: number;
+}
+
+export interface EmbeddingRendererProps {
+  colorScheme: "light" | "dark";
+
+  viewportX: number;
+  viewportY: number;
+  viewportScale: number;
+
+  densityBandwidth: number;
+
   gamma: number;
   width: number;
   height: number;
-  downsampleMaxPoints: number | null;
-  downsampleDensityWeight: number;
-  isGis: boolean;
-  skipDownsampleCompute?: boolean;
+
+  sources: Record<string, RendererSource>;
+  layers: RendererLayer[];
+
+  /** Enable GIS mode (transparent canvas background over basemap + Mercator Y unprojection). */
+  isGis?: boolean;
 }
+
+/** Rewrite the f16-enabled WGSL program to its f32 equivalent for adapters without `shader-f16`. */
+function f32ProgramOf(src: string): string {
+  return src
+    .replace(/^enable f16;\s*$/m, "// enable f16; // stripped for f32 fallback path")
+    .replace(/vec4<f16>/g, "vec4<f32>");
+}
+
+/** Skip GPU spatial sorting above this point count to avoid allocating >1 GB of transient sort buffers alongside
+ *  persistent coordinate buffers on 75M–322M datasets. */
+const MAX_SORT_POINTS = 50_000_000;
 
 export interface DensityMap {
   data: Float32Array;
@@ -77,49 +113,86 @@ export interface DensityMap {
   coordinateAtPixel: (x: number, y: number) => Point;
 }
 
-/** Rewrite the f16-enabled WGSL program to its f32 equivalent.
- *
- *  The blur/KDE pipeline stores intermediate densities in an f16 storage
- *  buffer aliased with a u32 count buffer (they share the 4-byte cell
- *  layout: one u32 == two adjacent f16). On adapters that don't expose
- *  the `shader-f16` feature (e.g. NVIDIA Pascal / Intel UHD via Dawn D3D12)
- *  we instead use one f32 per cell, which keeps the byte layout of the
- *  aliased u32 atomics intact.
- *
- *  The substitutions here are exhaustive for the current `program.wgsl`:
- *    - strip `enable f16;`
- *    - `array<f16>` → `array<f32>`
- *    - `f16(y0)` → `y0` (already f32)
- *    - `f16(f32((*dst)[offset]) + y0)` → `f32((*dst)[offset]) + y0`
- *    - `bitcast<u32>(vec2((*src)[offset * 2], (*src)[offset * 2 + 1]))`
- *       → `bitcast<u32>((*src)[offset])` (read the aliased u32 from one
- *       f32 slot instead of two f16 slots).
- *  Host-side the blur buffer size doubles from 2 to 4 bytes per cell
- *  (see blurBufferSize below).
- */
-/** Sentinel ``Float32Array`` used to "park" the f32 fill path while the
- *  packed (u16 → GPU compute unpack) path drives the storage buffers.
- *  Reusing one fixed reference makes ``gpuBufferData``'s identity check
- *  short-circuit to a no-op (it sees ``state.data === EMPTY_F32`` on
- *  every subsequent setProps and skips the writeBuffer). */
-const EMPTY_F32: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(0));
-
-function boundsEqual(a: [number, number] | null, b: [number, number] | null): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return false;
-  return a[0] === b[0] && a[1] === b[1];
+interface SourceState {
+  df: Dataflow;
+  inputs: DataInputs;
+  buffers: DataBuffers;
+  /** The grid of the points (from sorting them, see sort_points.ts), to estimate how many are in the viewport.
+   *  Null until the GPU has computed it. */
+  grid: { value: PointGrid | null };
 }
 
-function f32ProgramOf(src: string): string {
-  return src
-    .replace(/^enable f16;\s*$/m, "// enable f16; // stripped for f32 fallback path")
-    .replace(/array<f16>/g, "array<f32>")
-    .replace(/f16\(y0\)/g, "y0")
-    .replace(/f16\(f32\(\(\*dst\)\[offset\]\) \+ y0\)/g, "f32((*dst)[offset]) + y0")
-    .replace(
-      /bitcast<u32>\(vec2\(\(\*src\)\[offset \* 2\], \(\*src\)\[offset \* 2 \+ 1\]\)\)/g,
-      "bitcast<u32>((*src)[offset])",
-    );
+/** An upper bound of the fraction of points within `margin` of the clip space viewport ([-1, 1]^2), with the given
+ *  data to clip space matrix (scale and translation): the points in the grid cells overlapping the viewport.
+ *  The last result of each grid is cached (it's used several times per frame with the same arguments). */
+function visibleFraction(grid: PointGrid, matrix: Matrix3, margin: number): number {
+  if (grid.total == 0) {
+    return 0;
+  }
+  let [sx, , , , sy, , tx, ty] = matrix;
+  let cached = visibleFractionCache.get(grid);
+  if (
+    cached != null &&
+    cached.sx == sx &&
+    cached.sy == sy &&
+    cached.tx == tx &&
+    cached.ty == ty &&
+    cached.margin == margin
+  ) {
+    return cached.value;
+  }
+  // The visible cells along each axis (cells are closed intervals: the last cell includes the max).
+  let visibleCells = (v0: number, v1: number, s: number, t: number): boolean[] => {
+    let size = (v1 - v0) / SORT_GRID;
+    let result: boolean[] = [];
+    for (let i = 0; i < SORT_GRID; i++) {
+      let a = (v0 + i * size) * s + t;
+      let b = (v0 + (i + 1) * size) * s + t;
+      result.push(!(Math.max(a, b) < -1 - margin || Math.min(a, b) > 1 + margin));
+    }
+    return result;
+  };
+  let columns = visibleCells(grid.x0, grid.x1, sx, tx);
+  let rows = visibleCells(grid.y0, grid.y1, sy, ty);
+  let visible = 0;
+  for (let cy = 0; cy < SORT_GRID; cy++) {
+    if (!rows[cy]) {
+      continue;
+    }
+    for (let cx = 0; cx < SORT_GRID; cx++) {
+      if (columns[cx]) {
+        visible += grid.counts[cy * SORT_GRID + cx];
+      }
+    }
+  }
+  let value = visible / grid.total;
+  visibleFractionCache.set(grid, { sx, sy, tx, ty, margin, value });
+  return value;
+}
+
+const visibleFractionCache = new WeakMap<
+  PointGrid,
+  { sx: number; sy: number; tx: number; ty: number; margin: number; value: number }
+>();
+
+/** The shared density of a source with a given number of categories. */
+interface DensityState {
+  df: Dataflow;
+  /** Whether any layer may need the density (see layerMayNeedDensity). If not, the buffers are not allocated. */
+  enabled: DataflowValue<boolean>;
+  /** The number of categories of the density. */
+  categoryCount: number;
+  buffers: DensityBuffers;
+  encode: DataflowNode<(encoder: GPUCommandEncoder, frame: FrameParameters) => void>;
+}
+
+interface LayerState {
+  type: RendererLayer["type"];
+  source: SourceState;
+  density: DensityState;
+  df: Dataflow;
+  inputs: LayerInputs;
+  encode: DataflowNode<LayerEncoder>;
 }
 
 export class EmbeddingRenderer {
@@ -131,35 +204,13 @@ export class EmbeddingRenderer {
   private df: Dataflow;
   private device: DataflowNode<GPUDevice>;
   private module: DataflowNode<GPUShaderModule>;
-  private uniforms: ModuleUniforms;
+  private sortPipelines: DataflowNode<SortPipelines>;
   private context: GPUCanvasContext;
-  private renderInputs: RenderInputs;
-  private dataBuffers: DataBuffers;
-  private renderer: DataflowNode<(props: EmbeddingRendererProps, textureView: GPUTextureView) => void>;
-  /** GPU-side u32 unpack pipeline (compute pipeline + bind-group layout
-   *  only — the per-dispatch u32 source + uniform buffers are allocated
-   *  ephemerally inside ``runUnpack`` and defer-destroyed). The downstream
-   *  ``dataBuffers.x``/``y`` f32 storage buffers are filled by this
-   *  pipeline rather than by a JS-side ``Float32Array(N)`` allocation. */
-  private unpack: UnpackPipeline;
-  /** Last (xPacked, yPacked) values fed through the unpack pipeline. We
-   *  re-run the unpack only when the buffer reference *or* the bounds
-   *  change — Mosaic occasionally re-emits the same arrow batch on a
-   *  filter rebind, and a redundant 322 M-element compute dispatch is
-   *  expensive enough to make worth skipping. */
-  private lastXPacked: Uint32Array<ArrayBuffer> | null = null;
-  private lastYPacked: Uint32Array<ArrayBuffer> | null = null;
-  private lastCoordsBoundsX: [number, number] | null = null;
-  private lastCoordsBoundsY: [number, number] | null = null;
-  /** Promise chain for the (X, Y) unpack pair. We chain so each call
-   *  awaits the previous unpack's defer-destroy before allocating its
-   *  own u32 source — keeping peak GPU residency at one ephemeral u32
-   *  source at a time (1.288 GB on 322 M), instead of two simultaneously
-   *  (which would push the GPU process past the ~4 GB cap). The render
-   *  loop ``await``s this before submitting render commands so the f32
-   *  destinations are guaranteed populated by the time the draw reads
-   *  them. */
-  private _unpackInFlight: Promise<void> = Promise.resolve();
+  private frame: FrameResources;
+  private sources: Map<string, SourceState> = new Map();
+  private layers: Map<string, LayerState> = new Map();
+  /** Shared densities, keyed by source and category count. */
+  private densities: Map<string, DensityState> = new Map();
 
   constructor(
     context: GPUCanvasContext,
@@ -169,96 +220,41 @@ export class EmbeddingRenderer {
     height: number,
     useF16: boolean = true,
   ) {
-    this.useF16 = useF16;
     this.context = context;
     this.gpuDevice = device;
+    this.useF16 = useF16;
 
     this.props = {
-      mode: "points",
       colorScheme: "light",
-      x: new Float32Array(),
-      y: new Float32Array(),
-      xPacked: null,
-      yPacked: null,
-      coordsBoundsX: null,
-      coordsBoundsY: null,
-      category: null,
-
-      categoryCount: 1,
-      categoryColors: null,
 
       viewportX: 0,
       viewportY: 0,
       viewportScale: 1,
 
-      pointSize: 1,
-      pointAlpha: 1,
-      pointsAlpha: 1,
-
-      densityScaler: 1,
-      densityBandwidth: 1,
-      densityQuantizationStep: 0.1,
-      contoursAlpha: 1,
-      densityAlpha: 1,
+      densityBandwidth: 20,
 
       gamma: 2.2,
       width: width,
       height: height,
 
-      downsampleMaxPoints: 4000000,
-      downsampleDensityWeight: 5,
+      sources: {},
+      layers: [],
       isGis: false,
-      skipDownsampleCompute: false,
     };
 
     this.viewport = new Viewport({ x: 0, y: 0, scale: 1 }, width, height);
 
     this.df = new Dataflow();
     let df = this.df;
-    this.renderInputs = {
-      mode: df.value(this.props.mode),
-      colorScheme: df.value(this.props.colorScheme),
-      // ``count`` is the canonical source of truth for buffer sizing —
-      // it is set by ``setProps`` from whichever input is active
-      // (``x.length`` or ``xPacked.length``). Keeping it separate from
-      // ``xData`` lets the f32 storage buffer be sized correctly even
-      // when the f32 path is dormant (packed mode).
-      count: df.value(0),
-      xData: df.value(this.props.x),
-      yData: df.value(this.props.y),
-      categoryData: df.value(this.props.category),
-      categoryCount: df.value(this.props.categoryCount),
-      categoryColors: df.value(this.props.categoryColors),
-      matrix: df.value(matrix3_identity()),
-      width: df.value(width),
-      height: df.value(height),
-      pointSize: df.value(this.props.pointSize),
-      densityBandwidth: df.value(this.props.densityBandwidth),
-      downsampleMaxPoints: df.value(this.props.downsampleMaxPoints),
-      downsampleDensityWeight: df.value(this.props.downsampleDensityWeight),
-    };
     this.device = df.value(device);
-    this.dataBuffers = makeDataBuffers(df, this.device, this.renderInputs);
-    // The pipeline itself is cheap to compile (one ~30-line WGSL kernel)
-    // and lives for the device's lifetime. The u32 source + uniform
-    // buffers a dispatch needs are allocated fresh per call inside
-    // ``runUnpack`` — keeping ~1.288 GB of persistent u32 GPU memory
-    // off the books at 322 M points (the persistent dataflow node would
-    // crash the GPU process on cold load against the ~4 GB cap).
-    this.unpack = makeUnpackPipeline(df, this.device);
     const moduleCode = this.useF16 ? programCode : f32ProgramOf(programCode);
     this.module = df.derive([this.device], (device) => device.createShaderModule({ code: moduleCode }));
-    this.uniforms = makeModuleUniforms(df, this.device);
-    this.renderer = makeRenderCommand(
-      df,
-      this.device,
-      this.module,
-      this.uniforms,
-      format,
-      this.renderInputs,
-      this.dataBuffers,
-      this.useF16,
-    );
+    this.sortPipelines = df.derive([this.device], makeSortPipelines);
+    this.frame = makeFrameResources(df, this.device, this.module, format, {
+      width: df.value(width),
+      height: df.value(height),
+      densityBandwidth: df.value(this.props.densityBandwidth),
+    });
   }
 
   /** Set renderer props. Returns true if a render is needed. */
@@ -266,198 +262,300 @@ export class EmbeddingRenderer {
     let needsRender = false;
     let key: keyof EmbeddingRendererProps;
     for (key in newProps) {
-      if (newProps[key] === this.props[key]) {
+      let value = newProps[key];
+      if (key == "sources") {
+        if (sourcesEqual(value as any, this.props.sources)) {
+          continue;
+        }
+      } else if (key == "layers") {
+        if (layersEqual(value as any, this.props.layers)) {
+          continue;
+        }
+      } else if (value === this.props[key]) {
         continue;
       }
-      (this.props as any)[key] = newProps[key];
+      (this.props as any)[key] = value;
       needsRender = true;
     }
     this.viewport.update(
       { x: this.props.viewportX, y: this.props.viewportY, scale: this.props.viewportScale },
       this.props.width,
       this.props.height,
-      this.props.isGis,
+      this.props.isGis ?? false,
     );
-    // Decide which fill path is active. Packed mode requires both axes
-    // to be u32 + their bounds — partial coverage falls back to the
-    // f32 path (the renderer never mixes fill paths within a frame).
-    const usePacked =
-      this.props.xPacked != null &&
-      this.props.yPacked != null &&
-      this.props.coordsBoundsX != null &&
-      this.props.coordsBoundsY != null;
-    // Memory-leak fix (heap snapshot proved 4 × 627 MiB Uint32Arrays were
-    // pinned via these refs after the consumer nulled xPacked, sealing the
-    // V8 ArrayBuffer pool below the next batch's 1.3 GB demand). When
-    // packed mode is OFF (consumer signalled null), drop the previous
-    // packed refs so V8 can reclaim the backing stores. Identity check is
-    // restored on the next non-null setProps via the unpack pass.
-    if (!usePacked) {
-      this.lastXPacked = null;
-      this.lastYPacked = null;
-      this.lastCoordsBoundsX = null;
-      this.lastCoordsBoundsY = null;
-    }
-    const count = usePacked ? this.props.xPacked!.length : this.props.x.length;
-    this.renderInputs.count.value = count;
-    this.renderInputs.mode.value = this.props.mode;
-    this.renderInputs.colorScheme.value = this.props.colorScheme;
-    if (usePacked) {
-      // Park the f32 path on a fixed empty array so ``gpuBufferData``
-      // sees an unchanged reference and skips its writeBuffer call —
-      // the f32 storage buffer is filled by the unpack compute pass
-      // below instead.
-      if (this.renderInputs.xData.value !== EMPTY_F32) this.renderInputs.xData.value = EMPTY_F32;
-      if (this.renderInputs.yData.value !== EMPTY_F32) this.renderInputs.yData.value = EMPTY_F32;
-    } else {
-      this.renderInputs.xData.value = this.props.x;
-      this.renderInputs.yData.value = this.props.y;
-    }
-    this.renderInputs.categoryData.value = this.props.category;
-    this.renderInputs.categoryColors.value = this.props.categoryColors;
-    if (this.props.category != null) {
-      this.renderInputs.categoryCount.value = this.props.categoryCount;
-    } else {
-      this.renderInputs.categoryCount.value = 1;
-    }
-    this.renderInputs.matrix.value = this.viewport.matrix();
-    this.renderInputs.width.value = this.props.width;
-    this.renderInputs.height.value = this.props.height;
-    this.renderInputs.pointSize.value = this.props.pointSize;
-    this.renderInputs.densityBandwidth.value = this.props.densityBandwidth;
-    this.renderInputs.downsampleMaxPoints.value = this.props.downsampleMaxPoints;
-    this.renderInputs.downsampleDensityWeight.value = this.props.downsampleDensityWeight;
-
-    if (usePacked) {
-      this.maybeRunUnpack(
-        this.props.xPacked!,
-        this.props.yPacked!,
-        this.props.coordsBoundsX!,
-        this.props.coordsBoundsY!,
-        count,
-      );
-    }
+    this.frame.inputs.width.value = this.props.width;
+    this.frame.inputs.height.value = this.props.height;
+    this.frame.inputs.densityBandwidth.value = this.props.densityBandwidth;
+    // Add and update sources first, then layers (and their densities), and destroy removed sources last,
+    // so resources are always destroyed after the resources that depend on them.
+    this.syncSources();
+    this.syncLayers();
+    this.removeStaleSources();
     return needsRender;
   }
 
-  /** Run the GPU u32 → f32 unpack pass when (a) the packed buffer
-   *  reference changed *or* (b) the bounds changed. We materialise
-   *  ``dataBuffers.x``/``y`` first (their factories observe the new
-   *  ``count``) so they're sized to fit before the unpack writes into
-   *  them. Skipped on identical re-emit — Mosaic occasionally re-fires
-   *  the same arrow batch, and a redundant 322 M-element compute
-   *  dispatch costs both watt-hours and post-pan latency.
-   *
-   *  X and Y are sequenced (X submit + drain + destroy, *then* Y) so
-   *  only one ephemeral 1.288 GB u32 source is alive at a time. The
-   *  chain is exposed via ``unpackInFlight`` so the render loop can
-   *  ``await`` it before drawing — without that, the post-data-load
-   *  frame would render against a half-populated f32 destination. */
-  private maybeRunUnpack(
-    xPacked: Uint32Array<ArrayBuffer>,
-    yPacked: Uint32Array<ArrayBuffer>,
-    boundsX: [number, number],
-    boundsY: [number, number],
-    count: number,
-  ): void {
-    const sameX = this.lastXPacked === xPacked && boundsEqual(this.lastCoordsBoundsX, boundsX);
-    const sameY = this.lastYPacked === yPacked && boundsEqual(this.lastCoordsBoundsY, boundsY);
-    if (sameX && sameY) {
-      return;
+  private syncSources() {
+    let sources = this.props.sources;
+    for (let key in sources) {
+      let source = sources[key];
+      let state = this.sources.get(key);
+      if (state == null) {
+        let df = this.df.subgraph();
+        let inputs: DataInputs = {
+          xData: df.value(source.x),
+          yData: df.value(source.y),
+          categoryData: df.value(source.category),
+          maskData: df.value(source.mask ?? null),
+        };
+        let grid: SourceState["grid"] = { value: null };
+        let buffers = makeDataBuffers(df, this.device, this.sortPipelines, inputs, (g) => (grid.value = g));
+        state = { df, inputs, buffers, grid };
+        this.sources.set(key, state);
+      } else {
+        state.inputs.xData.value = source.x;
+        state.inputs.yData.value = source.y;
+        state.inputs.categoryData.value = source.category;
+        state.inputs.maskData.value = source.mask ?? null;
+      }
     }
-    // A single storage-buffer binding > device limit silently drops
-    // its dispatch on Dawn (the validation error fires on
-    // ``uncapturederror`` and the bind group is left as a hole). A
-    // clear console.error beats a blank canvas. With u32 the source
-    // binding is now the same size as the f32 destination (count * 4),
-    // so checking either is sufficient.
-    const bindBytes = count * 4;
-    const limit = this.gpuDevice.limits.maxStorageBufferBindingSize;
-    if (bindBytes > limit) {
-      console.error(
-        `[atlas-gpu] storage binding ${bindBytes} bytes exceeds maxStorageBufferBindingSize ${limit} — unpack skipped (count=${count}). Consider splitting the dataset.`,
-      );
-      return;
-    }
-    const pipeline = this.unpack.pipeline.value;
-    const layout = this.unpack.bindGroupLayout.value;
-    const device = this.gpuDevice;
-    // Capture refs to the destination buffers and bounds *now* — they
-    // could change before the chain executes. The chain itself fetches
-    // ``dataBuffers.x.value`` lazily at run time so a count-driven
-    // re-derive lands in the right place.
-    const runX = !sameX;
-    const runY = !sameY;
-    // Memory-leak fix: drop the previous identity refs *before* the unpack
-    // chain awaits — without this the OLD lastXPacked (627 MiB at 164 M
-    // points, 1.29 GB at 322 M) lives alongside the NEW xPacked param for
-    // the duration of runUnpack, doubling the V8 ArrayBuffer pressure
-    // exactly when toArray() in the next scatter is competing for the
-    // same pool. Re-assignment to the new value happens after each
-    // ``runUnpack`` resolves below.
-    if (runX) {
-      this.lastXPacked = null;
-      this.lastCoordsBoundsX = null;
-    }
-    if (runY) {
-      this.lastYPacked = null;
-      this.lastCoordsBoundsY = null;
-    }
-    const boundsXCopy: [number, number] = [boundsX[0], boundsX[1]];
-    const boundsYCopy: [number, number] = [boundsY[0], boundsY[1]];
-    // Self-healing chain: ``.catch`` swallows a poisoned previous chain
-    // (e.g. device.lost mid-unpack) so subsequent maybeRunUnpack calls
-    // can still queue work. The render loop's own watchdog already
-    // surfaces the underlying device failure.
-    this._unpackInFlight = this._unpackInFlight
-      .catch(() => {})
-      .then(async () => {
-        if (runX) {
-          const xDest = this.dataBuffers.x.value;
-          await runUnpack(device, pipeline, layout, xPacked, xDest, {
-            min: boundsXCopy[0],
-            max: boundsXCopy[1],
-          });
-          this.lastXPacked = xPacked;
-          this.lastCoordsBoundsX = boundsXCopy;
-        }
-        if (runY) {
-          const yDest = this.dataBuffers.y.value;
-          await runUnpack(device, pipeline, layout, yPacked, yDest, {
-            min: boundsYCopy[0],
-            max: boundsYCopy[1],
-          });
-          this.lastYPacked = yPacked;
-          this.lastCoordsBoundsY = boundsYCopy;
-        }
-      })
-      .catch((err) => {
-        console.error("[atlas-gpu] u32 unpack chain failed:", err);
-      });
   }
 
-  /** Promise that resolves when the most recently scheduled unpack
-   *  chain has fully landed (X submit + drain + destroy, then Y same).
-   *  Render-loop callers should ``await`` this before submitting a
-   *  draw so the f32 storage buffers are populated when the vertex
-   *  shader reads them. */
-  get unpackInFlight(): Promise<void> {
-    return this._unpackInFlight;
+  /** Destroy sources that are no longer in the props (after the layers and densities using them). */
+  private removeStaleSources() {
+    for (let [key, state] of this.sources) {
+      if (!(key in this.props.sources)) {
+        state.df.destroy();
+        this.sources.delete(key);
+      }
+    }
+  }
+
+  private syncLayers() {
+    let visited = new Set<string>();
+    let usedDensities = new Set<string>();
+    let enabledDensities = new Set<string>();
+    // Points layers only use the total density (for downsampling): they share the density of a density layer of the
+    // same source if there is one, otherwise they use a density without categories.
+    let densityCategoryCounts = new Map<string, number>();
+    for (let layer of this.props.layers) {
+      if (layer.type == "density" && !densityCategoryCounts.has(layer.source)) {
+        densityCategoryCounts.set(layer.source, this.layerCategoryCount(layer));
+      }
+    }
+    for (let layer of this.props.layers) {
+      // Only sources in the current props (removed sources are destroyed after this, see setProps).
+      let source = layer.source in this.props.sources ? this.sources.get(layer.source) : undefined;
+      let categoryCount = this.layerCategoryCount(layer);
+      let sharedCount = densityCategoryCounts.get(layer.source);
+      let densityCategoryCount = layer.type == "density" ? categoryCount : (sharedCount ?? 1);
+      // A points layer's own density (no density layer of the source) is only used for downsampling, not drawn: it
+      // uses nearest-cell accumulation (cheaper; the density only weights the sampling).
+      let samplingOnly = layer.type == "points" && sharedCount == null;
+      let densityKey = samplingOnly ? `${layer.source}#sampling` : `${layer.source}#${densityCategoryCount}`;
+      let density = source != null ? this.densityFor(densityKey, source, densityCategoryCount, samplingOnly) : null;
+      let state = this.layers.get(layer.key);
+      if (
+        state != null &&
+        (density == null || state.source !== source || state.density !== density || state.type != layer.type)
+      ) {
+        state.df.destroy();
+        this.layers.delete(layer.key);
+        state = undefined;
+      }
+      if (source == null || density == null) {
+        continue;
+      }
+      visited.add(layer.key);
+      usedDensities.add(densityKey);
+      if (layerMayNeedDensity(layer, source.buffers.count.value)) {
+        enabledDensities.add(densityKey);
+      }
+      if (state == null) {
+        let df = this.df.subgraph();
+        let inputs: LayerInputs = {
+          categoryCount: df.value(categoryCount),
+          categoryColors: df.value(layer.categoryColors),
+        };
+        let make = layer.type == "points" ? makePointsLayerCommand : makeDensityLayerCommand;
+        let encode = make(df, this.device, this.module, this.frame, source, density, inputs);
+        state = { type: layer.type, source, density, df, inputs, encode };
+        this.layers.set(layer.key, state);
+      } else {
+        // (A points layer keeps its density, and so its state, when its category count changes.)
+        state.inputs.categoryCount.value = categoryCount;
+        state.inputs.categoryColors.value = layer.categoryColors;
+      }
+    }
+    for (let [key, state] of this.layers) {
+      if (!visited.has(key)) {
+        state.df.destroy();
+        this.layers.delete(key);
+      }
+    }
+    // Destroy densities after the layers that use them.
+    for (let [key, density] of this.densities) {
+      if (!usedDensities.has(key)) {
+        density.df.destroy();
+        this.densities.delete(key);
+      } else {
+        density.enabled.value = enabledDensities.has(key);
+      }
+    }
+  }
+
+  /** The category count of a layer (1 if its source has no categories). */
+  private layerCategoryCount(layer: RendererLayer): number {
+    let source = this.props.sources[layer.source];
+    return source != null && source.category != null ? layer.categoryCount : 1;
+  }
+
+  private densityFor(key: string, source: SourceState, categoryCount: number, samplingOnly: boolean): DensityState {
+    // Densities are keyed by source key, and are destroyed (in syncLayers) before their source
+    // (in removeStaleSources), so an existing density always belongs to the current source.
+    let density = this.densities.get(key);
+    if (density == null) {
+      let df = this.df.subgraph();
+      let enabled = df.value(false);
+      let { buffers, encode } = makeSharedDensityCommand(
+        df,
+        this.device,
+        this.module,
+        this.frame,
+        source.buffers,
+        df.value(categoryCount),
+        enabled,
+        samplingOnly,
+        this.useF16,
+      );
+      density = { df, enabled, categoryCount, buffers, encode };
+      this.densities.set(key, density);
+    }
+    return density;
   }
 
   /** Render */
   render(): void {
-    this.renderer.value(this.props, this.context.getCurrentTexture().createView());
+    let props = this.props;
+    let device = this.device.value;
+    let fbWidth = this.frame.fbWidth.value;
+    let fbHeight = this.frame.fbHeight.value;
+    let scalerX = props.width / fbWidth;
+    let scalerY = props.height / fbHeight;
+    let safeMarginAdjustmentMatrix: Matrix3 = [scalerX, 0, 0, 0, scalerY, 0, 0, 0, 1];
+    let frame: FrameParameters = {
+      matrix: matrix3_matrix_mul_matrix(safeMarginAdjustmentMatrix, this.viewport.matrix()),
+      viewXYScaler: [1 / scalerX, 1 / scalerY],
+      backgroundColor: props.isGis ? [0, 0, 0, 0] : props.colorScheme == "light" ? [1, 1, 1, 1] : [0, 0, 0, 1],
+      gamma: props.gamma,
+      downsampledLayers: new Set(),
+    };
+
+    this.frame.uniforms.update.value({
+      ...emptyUniforms(),
+      framebuffer_width: fbWidth,
+      framebuffer_height: fbHeight,
+      gamma: frame.gamma,
+      view_xy_scaler: frame.viewXYScaler,
+      background_color: frame.backgroundColor,
+    });
+
+    let encoder = device.createCommandEncoder();
+    const flushEncoder = () => {
+      device.queue.submit([encoder.finish()]);
+      encoder = device.createCommandEncoder();
+      return encoder;
+    };
+    // The first layer render pass clears the framebuffer (see `layerLoadOp`), or the clear pass below if none.
+    this.frame.textures.frameState.cleared = false;
+    // Estimate each shared density once, if any layer needs it in this frame. This is also where points layers decide
+    // to downsample (with the density), once per frame.
+    let densities = new Set<DensityState>();
+    for (let layer of props.layers) {
+      let state = this.layers.get(layer.key);
+      if (state == null) {
+        continue;
+      }
+      let count = state.source.buffers.count.value;
+      if (layer.type == "points") {
+        if (!pointsLayerVisible(layer)) {
+          continue;
+        }
+        // Upload changed points first (that resets the grid used by visiblePointsBound).
+        state.source.buffers.x.value;
+        let bound = visiblePointsBound(state.source, frame.matrix, pointsCullMargin(layer, this.frame));
+        if (layerNeedsDensity(layer, count, bound)) {
+          frame.downsampledLayers.add(layer.key);
+          densities.add(state.density);
+        }
+      } else if (layerNeedsDensity(layer, count)) {
+        densities.add(state.density);
+      }
+    }
+    for (let density of densities) {
+      density.encode.value(encoder, frame);
+    }
+    // Layers accumulate into the shared framebuffer with order-independent blending
+    // (sum of premultiplied colors and sum of log(1 - alpha)), so draw order doesn't matter.
+    for (let layer of props.layers) {
+      const state = this.layers.get(layer.key);
+      if (state != null) {
+        encoder = state.encode.value(encoder, layer, frame, flushEncoder);
+      }
+    }
+    if (!this.frame.textures.frameState.cleared) {
+      this.frame.clear.value(encoder);
+      this.frame.textures.frameState.cleared = true;
+    }
+    this.frame.gammaCorrection.value(encoder, this.context.getCurrentTexture().createView());
+    device.queue.submit([encoder.finish()]);
   }
 
   /** Destroy the renderer and free any resource */
   destroy(): void {
+    this.sources.clear();
+    this.layers.clear();
+    this.densities.clear();
     this.df.destroy();
   }
 
-  /** Produce a density map */
-  async densityMap(width: number, height: number, radius: number, viewportState: ViewportState): Promise<DensityMap> {
+  /** Produce a density map of points. */
+  async densityMap(
+    data: { x: Float32Array<ArrayBuffer>; y: Float32Array<ArrayBuffer> },
+    width: number,
+    height: number,
+    radius: number,
+    viewportState: ViewportState,
+  ): Promise<DensityMap> {
     let subgraph = this.df.subgraph();
+    // Use the GPU buffers of a source that holds exactly these arrays, otherwise upload them temporarily.
+    // The buffers are read when the command is encoded, synchronously below, so they hold these arrays.
+    let buffers: DataBuffers | null = null;
+    for (let state of this.sources.values()) {
+      // (Not a source with a mask: the density map is of all the given points.)
+      if (
+        state.inputs.xData.value === data.x &&
+        state.inputs.yData.value === data.y &&
+        state.inputs.maskData.value == null
+      ) {
+        buffers = state.buffers;
+        break;
+      }
+    }
+    if (buffers == null) {
+      buffers = makeDataBuffers(
+        subgraph,
+        this.device,
+        this.sortPipelines,
+        {
+          xData: subgraph.value(data.x),
+          yData: subgraph.value(data.y),
+          categoryData: subgraph.value(null),
+          maskData: subgraph.value(null),
+        },
+        undefined,
+        false,
+      );
+    }
     let { x, y, scale: s } = viewportState;
     let positionMatrix: Matrix3 = [s, 0, 0, 0, s, 0, -x * s, -y * s, 1];
     let inv_matrix = matrix3_inverse(positionMatrix);
@@ -465,18 +563,24 @@ export class EmbeddingRenderer {
       subgraph,
       this.device,
       this.module,
-      this.uniforms,
+      this.frame.layouts,
+      makeModuleUniforms(subgraph, this.device),
       subgraph.value(width),
       subgraph.value(height),
       subgraph.value(radius),
       subgraph.value(positionMatrix),
-      this.dataBuffers,
+      buffers,
+      this.useF16,
     );
-    let data = await cmd.value();
-    let isGis = this.props.isGis;
-    subgraph.destroy();
+    let isGis = this.props.isGis ?? false;
+    let result: Float32Array;
+    try {
+      result = await cmd.value();
+    } finally {
+      subgraph.destroy();
+    }
     return {
-      data: data,
+      data: result,
       width: width,
       height: height,
       coordinateAtPixel: (x: number, y: number) => {
@@ -489,189 +593,489 @@ export class EmbeddingRenderer {
   }
 }
 
-export interface RenderInputs {
-  mode: DataflowValue<RenderMode>;
-  colorScheme: DataflowValue<"light" | "dark">;
-  /** Canonical point count — drives storage-buffer sizing regardless of
-   *  whether the active fill path is f32 (``xData``) or packed u32
-   *  (``setProps`` runs the unpack compute pass). */
-  count: DataflowValue<number>;
+function sourcesEqual(a: Record<string, RendererSource>, b: Record<string, RendererSource>): boolean {
+  let aKeys = Object.keys(a);
+  if (aKeys.length != Object.keys(b).length) {
+    return false;
+  }
+  for (let key of aKeys) {
+    let sa = a[key];
+    let sb = b[key];
+    if (
+      sb == null ||
+      sa.x !== sb.x ||
+      sa.y !== sb.y ||
+      sa.category !== sb.category ||
+      (sa.mask ?? null) !== (sb.mask ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function layersEqual(a: RendererLayer[], b: RendererLayer[]): boolean {
+  if (a.length != b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    let la = a[i] as any;
+    let lb = b[i] as any;
+    for (let key in la) {
+      if (la[key] !== lb[key]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+interface FrameParameters {
+  matrix: Matrix3;
+  viewXYScaler: Vector2;
+  backgroundColor: Vector4;
+  gamma: number;
+  /** The points layers that downsample in this frame (their shared density is computed first, see `render`). */
+  downsampledLayers: Set<string>;
+}
+
+type LayerEncoder = (
+  encoder: GPUCommandEncoder,
+  layer: RendererLayer,
+  frame: FrameParameters,
+  flushEncoder: () => GPUCommandEncoder,
+) => GPUCommandEncoder;
+
+export interface DataInputs {
   xData: DataflowValue<Float32Array<ArrayBuffer>>;
   yData: DataflowValue<Float32Array<ArrayBuffer>>;
   categoryData: DataflowValue<Uint8Array<ArrayBuffer> | null>;
+  maskData: DataflowValue<Uint32Array | null>;
+}
+
+interface LayerInputs {
   categoryCount: DataflowValue<number>;
   categoryColors: DataflowValue<string[] | null>;
-  pointSize: DataflowValue<number>;
-  densityBandwidth: DataflowValue<number>;
-  matrix: DataflowValue<Matrix3>;
-  width: DataflowValue<number>;
-  height: DataflowValue<number>;
-  downsampleMaxPoints: DataflowValue<number | null>;
-  downsampleDensityWeight: DataflowValue<number>;
 }
 
 export interface DataBuffers {
   x: DataflowNode<GPUBuffer>;
   y: DataflowNode<GPUBuffer>;
-  category: DataflowNode<GPUBuffer | null>;
+  category: DataflowNode<GPUBuffer>;
+  /** The number of points in the buffers: the points to draw (with a mask, only the points in the mask are in the
+   *  buffers). */
   count: DataflowNode<number>;
+  /** The number of points of the source, including those outside the mask (the grid counts all of them). */
+  allCount: DataflowNode<number>;
 }
 
-export interface AuxiliaryResources {
-  colorTexture: DataflowNode<GPUTexture>;
-  colorTextureFormat: GPUTextureFormat;
-  alphaTexture: DataflowNode<GPUTexture>;
-  alphaTextureFormat: GPUTextureFormat;
+/** Densities are stored in groups of 4 categories (see program.wgsl). */
+export interface DensityBuffers {
+  /** Accumulated counts (u32), 4 per cell. */
   countBuffer: DataflowNode<GPUBuffer>;
-  blurBuffer: DataflowNode<GPUBuffer>;
+  /** The first blur pass (vec4<f16> per cell). */
+  swapBuffer: DataflowNode<GPUBuffer>;
+  /** The density (vec4<f16> per cell). */
+  densityBuffer: DataflowNode<GPUBuffer>;
 }
 
-function makeDataBuffers(df: Dataflow, device: DataflowNode<GPUDevice>, inputs: RenderInputs): DataBuffers {
-  let usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-  // ``inputs.count`` is the renderer-set canonical count. In the f32
-  // fill path it equals ``xData.length`` (set in ``setProps``); in the
-  // packed path the renderer sets it from ``xPacked.length`` and writes
-  // the f32 buffer through the unpack compute pass instead of through
-  // ``gpuBufferData``.
-  const count = inputs.count;
-  const xyDataSize = df.derive([count], (c: number) => c * 4);
-  const categoryDataSize = count;
-  const xBuffer = df.statefulDerive(
-    [device, df.statefulDerive([device, xyDataSize, usage], gpuBuffer), inputs.xData],
-    gpuBufferData,
-  );
-  const yBuffer = df.statefulDerive(
-    [device, df.statefulDerive([device, xyDataSize, usage], gpuBuffer), inputs.yData],
-    gpuBufferData,
-  );
-  const categoryBuffer = df.statefulDerive(
-    [device, df.statefulDerive([device, categoryDataSize, usage], gpuBuffer), inputs.categoryData],
-    gpuBufferData,
-  );
-  return { x: xBuffer, y: yBuffer, category: categoryBuffer, count: count };
+interface FrameResources {
+  inputs: {
+    width: DataflowValue<number>;
+    height: DataflowValue<number>;
+    densityBandwidth: DataflowValue<number>;
+  };
+  fbWidth: DataflowNode<number>;
+  fbHeight: DataflowNode<number>;
+  /** The visible part of the framebuffer (x, y, width, height). */
+  visibleRect: DataflowNode<[number, number, number, number]>;
+  densityWidth: DataflowNode<number>;
+  densityHeight: DataflowNode<number>;
+  densityPixelRatio: number;
+  kdeCoeffs: DataflowNode<Vector4>;
+  textures: FramebufferTextures;
+  /** The bind group layouts shared by the layers and densities. */
+  layouts: DataflowNode<BindGroupLayouts>;
+  uniforms: ModuleUniforms;
+  /** The index buffer of the points layers' chunked draws. */
+  chunkIndexBuffer: DataflowNode<GPUBuffer>;
+  clear: DataflowNode<(encoder: GPUCommandEncoder) => void>;
+  gammaCorrection: DataflowNode<(encoder: GPUCommandEncoder, textureView: GPUTextureView) => void>;
 }
 
-export function makeAuxiliaryResources(
+/** Upload points to the GPU, sorted by cell (see sort_points.ts): the order doesn't change the rendering, but drawing
+ *  is much faster. `onGrid` gets the grid of the points (or null when they change). With `sort` false, the points are
+ *  uploaded as they are (for computations where the order doesn't matter), and there's no grid. */
+function makeDataBuffers(
   df: Dataflow,
   device: DataflowNode<GPUDevice>,
-  framebufferWidth: DataflowNode<number>,
-  framebufferHeight: DataflowNode<number>,
-  densityWidth: DataflowNode<number>,
-  densityHeight: DataflowNode<number>,
-  categoryCount: DataflowNode<number>,
-  useF16: boolean = true,
-): AuxiliaryResources {
-  let colorTextureFormat: GPUTextureFormat = "rgba16float";
-  let alphaTextureFormat: GPUTextureFormat = "r16float";
-  let usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
-  let colorTexture = df.statefulDerive(
-    [device, framebufferWidth, framebufferHeight, colorTextureFormat, usage],
-    gpuTexture,
+  sortPipelines: DataflowNode<SortPipelines>,
+  inputs: DataInputs,
+  onGrid: (grid: PointGrid | null) => void = () => {},
+  sort: boolean = true,
+): DataBuffers {
+  const count = df.derive([inputs.xData, inputs.yData], (x: Float32Array, y: Float32Array) =>
+    Math.min(x.length, y.length),
   );
-  let alphaTexture = df.statefulDerive(
-    [device, framebufferWidth, framebufferHeight, alphaTextureFormat, usage],
-    gpuTexture,
+  // The output buffers (reallocated when the count changes).
+  const xState: Parameters<typeof gpuBuffer>[0] = {};
+  const yState: Parameters<typeof gpuBuffer>[0] = {};
+  const categoryState: Parameters<typeof gpuBuffer>[0] = {};
+  const orderState: Parameters<typeof gpuBuffer>[0] = {};
+  const sorted = df.statefulDerive(
+    [device, sortPipelines, inputs.xData, inputs.yData, inputs.categoryData, count],
+    (
+      state: {
+        x?: Float32Array;
+        y?: Float32Array;
+        version?: number;
+        destroy?: () => void;
+      },
+      device: GPUDevice,
+      pipelines: SortPipelines,
+      x: Float32Array<ArrayBuffer>,
+      y: Float32Array<ArrayBuffer>,
+      category: Uint8Array<ArrayBuffer> | null,
+      count: number,
+    ): SortedPointBuffers & { order: GPUBuffer | null } => {
+      let usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+      let buffers: SortedPointBuffers = {
+        x: gpuBuffer(xState, device, count * 4, usage),
+        y: gpuBuffer(yState, device, count * 4, usage),
+        category: gpuBuffer(categoryState, device, count, usage),
+      };
+      state.destroy ??= () => {
+        xState.destroy?.();
+        yState.destroy?.();
+        categoryState.destroy?.();
+        orderState.destroy?.();
+      };
+      if (!sort || count > MAX_SORT_POINTS) {
+        if (state.x !== x || state.y !== y) {
+          onGrid(null);
+        }
+        state.x = x;
+        state.y = y;
+        uploadPoints(device, x, y, category, buffers);
+        return { ...buffers, order: null };
+      }
+      // The index of each sorted point, to reorder masks (4 bytes per point). Always written, so that the first mask
+      // of a source doesn't sort its points again.
+      let order = gpuBuffer(orderState, device, count * 4, GPUBufferUsage.STORAGE);
+      // Ignore the grid of previous data (whose sort may complete after this). When only the categories change, the
+      // points (and so the grid) are the same, so keep the grid: culling stays on while they're sorted again.
+      // (Re-sorting is needed because the order within a cell isn't deterministic, see sort.wgsl.)
+      let version = (state.version = (state.version ?? 0) + 1);
+      if (state.x !== x || state.y !== y) {
+        onGrid(null);
+      }
+      state.x = x;
+      state.y = y;
+      uploadSortedPoints(device, pipelines, x, y, category, buffers, order, (grid) => {
+        if (state.version == version) {
+          onGrid(grid);
+        }
+      });
+      return { ...buffers, order };
+    },
   );
-  let countBufferSize = df.derive(
-    [densityWidth, densityHeight, categoryCount],
-    (w: number, h: number, c: number) => w * h * c * 4, // w * h * categoryCount * sizeof(uint32)
+  // The number of points in the mask.
+  const maskedCount = df.derive([inputs.maskData, count], (maskData: Uint32Array | null, count: number) =>
+    maskData == null ? count : maskPopulation(maskData, count),
   );
-  // 2 bytes/cell for f16, 4 bytes/cell for the f32 fallback (one f32 per
-  // cell keeps the aliased u32 count-buffer layout intact).
-  const blurBytesPerCell = useF16 ? 2 : 4;
-  let blurBufferSize = df.derive(
-    [densityWidth, densityHeight, categoryCount],
-    (w: number, h: number, c: number) => w * h * c * blurBytesPerCell,
+  // With a mask, the points in the mask, compacted (in their sorted order) on the GPU into other buffers: changing the
+  // mask doesn't upload the points again. The buffers grow as needed (and are freed without a mask).
+  const compactedXState: Parameters<typeof gpuBuffer>[0] = {};
+  const compactedYState: Parameters<typeof gpuBuffer>[0] = {};
+  const compactedCategoryState: Parameters<typeof gpuBuffer>[0] = {};
+  const compacted = df.statefulDerive(
+    [device, sortPipelines, sorted, inputs.maskData, count, maskedCount],
+    (
+      state: { capacity?: number; destroy?: () => void },
+      device: GPUDevice,
+      pipelines: SortPipelines,
+      sorted: SortedPointBuffers & { order: GPUBuffer | null },
+      maskData: Uint32Array | null,
+      count: number,
+      maskedCount: number,
+    ): SortedPointBuffers | null => {
+      state.destroy ??= () => {
+        compactedXState.destroy?.();
+        compactedYState.destroy?.();
+        compactedCategoryState.destroy?.();
+        state.capacity = undefined;
+      };
+      if (maskData == null) {
+        state.destroy();
+        return null;
+      }
+      if (state.capacity == null || state.capacity < maskedCount) {
+        state.capacity = Math.min(count, Math.ceil(maskedCount * 1.25));
+      }
+      let usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+      let output: SortedPointBuffers = {
+        x: gpuBuffer(compactedXState, device, state.capacity * 4, usage),
+        y: gpuBuffer(compactedYState, device, state.capacity * 4, usage),
+        category: gpuBuffer(compactedCategoryState, device, state.capacity, usage),
+      };
+      compactPoints(device, pipelines, maskData, count, sorted.order, sorted, output);
+      return output;
+    },
   );
-  let countBuffer = df.statefulDerive(
-    [device, countBufferSize, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC],
-    gpuBuffer,
-  );
-  let blurBuffer = df.statefulDerive([device, blurBufferSize, GPUBufferUsage.STORAGE], gpuBuffer);
-
+  let buffer = (key: "x" | "y" | "category") =>
+    df.derive([sorted, compacted], (sorted: SortedPointBuffers, compacted: SortedPointBuffers | null) =>
+      compacted != null ? compacted[key] : sorted[key],
+    );
   return {
-    colorTexture: colorTexture,
-    alphaTexture: alphaTexture,
-    colorTextureFormat: colorTextureFormat,
-    alphaTextureFormat: alphaTextureFormat,
-    countBuffer: countBuffer,
-    blurBuffer: blurBuffer,
+    x: buffer("x"),
+    y: buffer("y"),
+    category: buffer("category"),
+    count: maskedCount,
+    allCount: count,
   };
 }
 
-function makeRenderCommand(
+/** The number of points (of `count`) set in a mask. */
+function maskPopulation(mask: Uint32Array, count: number): number {
+  let n = 0;
+  let words = Math.min(mask.length, maskWords(count));
+  for (let i = 0; i < words; i++) {
+    let w = mask[i];
+    if (i == words - 1 && count % 32 != 0) {
+      w &= (1 << (count % 32)) - 1;
+    }
+    w = w - ((w >>> 1) & 0x55555555);
+    w = (w & 0x33333333) + ((w >>> 2) & 0x33333333);
+    n += (((w + (w >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+  }
+  return n;
+}
+
+function makeDensityBuffers(
+  df: Dataflow,
+  device: DataflowNode<GPUDevice>,
+  densityWidth: DataflowNode<number>,
+  densityHeight: DataflowNode<number>,
+  categoryCount: DataflowNode<number>,
+  enabled: DataflowNode<boolean> | null = null,
+  /** Without the final density (a placeholder): only the first blur pass (blur_swap_buffer) is computed. */
+  firstPassOnly: boolean = false,
+  useF16: boolean = true,
+): DensityBuffers {
+  // When disabled, use minimal placeholder buffers (so bind groups stay valid).
+  let enabledNode = enabled ?? df.value(true);
+  // Cells of all groups of 4 categories.
+  let cells = df.derive(
+    [densityWidth, densityHeight, categoryCount, enabledNode],
+    (w: number, h: number, c: number, e: boolean) => (e ? w * h * Math.ceil(c / 4) : 0),
+  );
+  let bytesPerCell = useF16 ? 8 : 16; // vec4<f16> vs vec4<f32>
+  let countBufferSize = df.derive([cells], (n) => n * 16); // 4 x u32
+  let densityBufferSize = df.derive([cells], (n) => n * bytesPerCell);
+  let countBuffer = df.statefulDerive(
+    [device, countBufferSize, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST],
+    gpuBuffer,
+  );
+  let swapBuffer = df.statefulDerive([device, densityBufferSize, GPUBufferUsage.STORAGE], gpuBuffer);
+  let densityBuffer = df.statefulDerive(
+    [
+      device,
+      firstPassOnly ? df.value(bytesPerCell) : densityBufferSize,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    ],
+    gpuBuffer,
+  );
+  return { countBuffer, swapBuffer, densityBuffer };
+}
+
+function makeFrameResources(
   df: Dataflow,
   device: DataflowNode<GPUDevice>,
   module: DataflowNode<GPUShaderModule>,
-  uniforms: ModuleUniforms,
   format: GPUTextureFormat,
-  inputs: RenderInputs,
-  dataBuffers: DataBuffers,
-  useF16: boolean = true,
-): DataflowNode<(props: EmbeddingRendererProps, textureView: GPUTextureView) => void> {
+  inputs: FrameResources["inputs"],
+): FrameResources {
   const densityPixelRatio = 4;
   let safeMargin = df.derive([inputs.densityBandwidth], (r: number) => Math.ceil(r * 3) + 1);
   let fbWidth = df.derive([inputs.width, safeMargin], (x: number, safeMargin: number) => x + safeMargin * 2);
   let fbHeight = df.derive([inputs.height, safeMargin], (x: number, safeMargin: number) => x + safeMargin * 2);
+  // The visible part of the framebuffer (without the safe margin).
+  let visibleRect = df.derive(
+    [inputs.width, inputs.height, safeMargin],
+    (w: number, h: number, m: number): [number, number, number, number] => [m, m, w, h],
+  );
   let densityWidth = df.derive([fbWidth], (x) => Math.ceil(x / densityPixelRatio));
   let densityHeight = df.derive([fbHeight], (x) => Math.ceil(x / densityPixelRatio));
-
-  let auxiliaryResources = makeAuxiliaryResources(
-    df,
-    device,
-    fbWidth,
-    fbHeight,
-    densityWidth,
-    densityHeight,
-    inputs.categoryCount,
-    useF16,
-  );
-  let bindGroups = makeBindGroups(df, device, uniforms.buffer, dataBuffers, auxiliaryResources);
-
-  // Create downsampling resources
-  let downsampleResources = makeDownsampleResources(df, device, dataBuffers.count, inputs.downsampleMaxPoints);
-
-  let accumulate = makeAccumulateCommand(df, device, module, bindGroups, dataBuffers, auxiliaryResources);
-  let drawPoints = makeDrawPointsCommand(df, device, module, bindGroups, dataBuffers, auxiliaryResources);
-  let drawPointsDownsampled = makeDrawPointsDownsampledCommand(
-    df,
-    device,
-    module,
-    bindGroups,
-    downsampleResources,
-    auxiliaryResources,
-  );
-  let drawPointsCompacted = makeDrawPointsCompactedCommand(
-    df,
-    device,
-    module,
-    bindGroups,
-    downsampleResources,
-    auxiliaryResources,
-  );
-  let drawDensityMap = makeDrawDensityMapCommand(df, device, module, bindGroups, auxiliaryResources);
-  let gammaCorrection = makeGammaCorrectionCommand(df, device, module, format, bindGroups);
-  let gaussianBlur = makeGaussianBlurCommand(df, device, module, bindGroups, fbWidth, fbHeight, inputs.categoryCount);
-
-  // Create downsampling command
-  let layoutsNode = df.derive([bindGroups.layouts], (layouts) => layouts);
-  let downsample = makeDownsampleCommand(
-    df,
-    device,
-    module,
-    df.derive([layoutsNode], (l) => l.group0),
-    df.derive([layoutsNode], (l) => l.group1),
-    auxiliaryResources.blurBuffer, // Pass blur buffer directly for density lookup
-    bindGroups.group0,
-    bindGroups.group1,
-    downsampleResources,
-    dataBuffers,
-  );
-
-  let kde_coeffs = df.derive(
+  let kdeCoeffs = df.derive(
     [inputs.densityBandwidth, fbWidth, densityWidth],
     (bandwidth: number, fbWidth: number, densityWidth: number) => kdeConfig((bandwidth / fbWidth) * densityWidth),
   );
+
+  let textures = makeFramebufferTextures(df, device, fbWidth, fbHeight);
+  let uniforms = makeModuleUniforms(df, device);
+
+  let layouts = df.derive([device], (device) => makeBindGroupLayouts(device));
+  let group0Layout = df.derive([layouts], (l) => l.group0);
+  let group3Layout = df.derive([layouts], (l) => l.group3);
+  let group0 = df.derive([device, group0Layout, uniforms.buffer], (device, layout, uniformBuffer) =>
+    device.createBindGroup({ layout: layout, entries: [{ binding: 0, resource: { buffer: uniformBuffer } }] }),
+  );
+  let group3 = df.derive(
+    [device, group3Layout, textures.colorTexture, textures.alphaTexture],
+    (device, layout, colorTexture, alphaTexture) =>
+      device.createBindGroup({
+        layout: layout,
+        entries: [
+          { binding: 0, resource: device.createSampler({}) },
+          { binding: 1, resource: colorTexture.createView() },
+          { binding: 2, resource: alphaTexture.createView() },
+        ],
+      }),
+  );
+
+  // Clears the framebuffer if no layer pass did (see `render`).
+  let clear = df.derive(
+    [textures.colorTexture, textures.alphaTexture],
+    (colorTexture, alphaTexture) => (encoder: GPUCommandEncoder) => {
+      beginLayerPass(encoder, textures, colorTexture, alphaTexture).end();
+    },
+  );
+
+  let gammaCorrection = makeGammaCorrectionCommand(
+    df,
+    device,
+    module,
+    format,
+    group0Layout,
+    group3Layout,
+    group0,
+    group3,
+  );
+
+  return {
+    inputs,
+    chunkIndexBuffer: makeChunkIndexBuffer(df, device),
+    fbWidth,
+    fbHeight,
+    visibleRect,
+    densityWidth,
+    densityHeight,
+    densityPixelRatio,
+    kdeCoeffs,
+    textures,
+    layouts,
+    uniforms,
+    clear,
+    gammaCorrection,
+  };
+}
+
+function emptyUniforms() {
+  return {
+    count: 0,
+    category_count: 1,
+    framebuffer_width: 0,
+    framebuffer_height: 0,
+    density_width: 0,
+    density_height: 0,
+    gamma: 1,
+    point_size: 0,
+    point_alpha: 0,
+    points_alpha: 0,
+    density_scaler: 0,
+    quantization_step: 0,
+    density_alpha: 0,
+    contours_alpha: 0,
+    matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1] as Matrix3,
+    view_xy_scaler: [1, 1] as Vector2,
+    kde: [0, 0, 0, 0] as Vector4,
+    background_color: [0, 0, 0, 0] as Vector4,
+    category_colors: [],
+  };
+}
+
+/** The density of a source, estimated once per frame and shared by the layers that need it
+ *  (density layers, and points layers that downsample). */
+function makeSharedDensityCommand(
+  df: Dataflow,
+  device: DataflowNode<GPUDevice>,
+  module: DataflowNode<GPUShaderModule>,
+  frame: FrameResources,
+  dataBuffers: DataBuffers,
+  categoryCount: DataflowNode<number>,
+  enabled: DataflowNode<boolean>,
+  /** Only used for downsampling (not drawn): accumulate points in their nearest cell (see `accumulate`). */
+  samplingOnly: boolean = false,
+  useF16: boolean = true,
+): { buffers: DensityBuffers; encode: DataflowNode<(encoder: GPUCommandEncoder, frame: FrameParameters) => void> } {
+  let uniforms = makeModuleUniforms(df, device);
+  // Downsampling only reads the first blur pass (see makePointsLayerCommand).
+  let buffers = makeDensityBuffers(
+    df,
+    device,
+    frame.densityWidth,
+    frame.densityHeight,
+    categoryCount,
+    enabled,
+    samplingOnly,
+    useF16,
+  );
+  let bindGroups = makeBindGroups(df, device, frame.layouts, uniforms.buffer, dataBuffers, buffers);
+  let accumulate = makeAccumulateCommand(df, device, module, bindGroups, dataBuffers, buffers);
+  let gaussianBlur = makeGaussianBlurCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    frame.densityWidth,
+    frame.densityHeight,
+    categoryCount,
+    samplingOnly,
+  );
+  let encode = df.derive(
+    [
+      uniforms.update,
+      frame.fbWidth,
+      frame.fbHeight,
+      frame.densityWidth,
+      frame.densityHeight,
+      frame.kdeCoeffs,
+      dataBuffers.count,
+      categoryCount,
+      accumulate,
+      gaussianBlur,
+    ],
+    (update, fbWidth, fbHeight, densityWidth, densityHeight, kde, count, categoryCount, accumulate, gaussianBlur) =>
+      (encoder: GPUCommandEncoder, frameParams: FrameParameters) => {
+        update({
+          ...emptyUniforms(),
+          count: count,
+          category_count: categoryCount,
+          framebuffer_width: fbWidth,
+          framebuffer_height: fbHeight,
+          density_width: densityWidth,
+          density_height: densityHeight,
+          matrix: frameParams.matrix,
+          kde: [kde[0], kde[1], kde[2], samplingOnly ? 1 : 0],
+        });
+        accumulate(encoder);
+        gaussianBlur(encoder);
+      },
+  );
+  return { buffers, encode };
+}
+
+/** Resources shared by points and density layers: uniforms and bind groups (reading the shared density). */
+function makeLayerResources(
+  df: Dataflow,
+  device: DataflowNode<GPUDevice>,
+  frame: FrameResources,
+  dataBuffers: DataBuffers,
+  densityBuffers: DensityBuffers,
+  inputs: LayerInputs,
+) {
+  let uniforms = makeModuleUniforms(df, device);
+  let bindGroups = makeBindGroups(df, device, frame.layouts, uniforms.buffer, dataBuffers, densityBuffers);
   let categoryColors = df.derive(
     [inputs.categoryColors, inputs.categoryCount],
     (colors: string[] | null, count: number) => {
@@ -681,181 +1085,209 @@ function makeRenderCommand(
       return colors.map((x) => parseColorNormalizedRgb(x));
     },
   );
-
-  return df.derive(
+  let updateUniforms = df.derive(
     [
-      device,
-      fbWidth,
-      fbHeight,
-      densityWidth,
-      densityHeight,
       uniforms.update,
+      frame.fbWidth,
+      frame.fbHeight,
+      frame.densityWidth,
+      frame.densityHeight,
+      frame.kdeCoeffs,
       dataBuffers.count,
-      inputs.matrix,
+      inputs.categoryCount,
       categoryColors,
-      drawPoints,
-      drawPointsDownsampled,
-      drawPointsCompacted,
-      gammaCorrection,
-      accumulate,
-      gaussianBlur,
-      drawDensityMap,
-      downsample,
-      kde_coeffs,
     ],
-    (
-      device,
-      fbWidth,
-      fbHeight,
-      densityWidth,
-      densityHeight,
-      updateUniforms,
-      count: number,
-      positionMatrix: Matrix3,
-      categoryColors,
-      drawPoints,
-      drawPointsDownsampled,
-      drawPointsCompacted,
-      gammaCorrection,
-      accumulate,
-      gaussianBlur,
-      drawDensityMap,
-      downsample,
-      kde_coeffs,
-    ) =>
-      (props, textureView) => {
-        let backgroundColor: Vector4 = props.colorScheme == "light" ? [1, 1, 1, 0] : [0, 0, 0, 0];
-        let scalerX = props.width / fbWidth;
-        let scalerY = props.height / fbHeight;
-        let safeMarginAdjustmentMatrix: Matrix3 = [scalerX, 0, 0, 0, scalerY, 0, 0, 0, 1];
-        let matrix = matrix3_matrix_mul_matrix(safeMarginAdjustmentMatrix, positionMatrix);
-        updateUniforms({
+    (update, fbWidth, fbHeight, densityWidth, densityHeight, kde, count, categoryCount: number, categoryColors) =>
+      (layer: RendererLayer, frameParams: FrameParameters) => {
+        update({
           count: count,
-          category_count: props.categoryCount,
+          category_count: categoryCount,
           framebuffer_width: fbWidth,
           framebuffer_height: fbHeight,
           density_width: densityWidth,
           density_height: densityHeight,
-          gamma: props.gamma,
-          point_size: Math.max(props.mode == "points" ? 0.3 : 0.1, props.pointSize),
-          point_alpha: props.pointAlpha,
-          points_alpha: props.pointsAlpha,
-          density_scaler: props.densityScaler / (densityPixelRatio * densityPixelRatio),
-          quantization_step: props.densityQuantizationStep,
-          density_alpha: props.densityAlpha,
-          contours_alpha: props.contoursAlpha,
-          matrix: matrix,
-          view_xy_scaler: [1 / scalerX, 1 / scalerY],
-          kde_causal: kde_coeffs.kde_causal,
-          kde_anticausal: kde_coeffs.kde_anticausal,
-          kde_a: kde_coeffs.kde_a,
-          background_color: backgroundColor,
+          gamma: frameParams.gamma,
+          point_size: layer.pointSize,
+          point_alpha: layer.pointAlpha,
+          points_alpha: layer.pointsAlpha,
+          density_scaler: layer.densityScaler / (frame.densityPixelRatio * frame.densityPixelRatio),
+          quantization_step: layer.densityQuantizationStep,
+          density_alpha: layer.densityAlpha,
+          contours_alpha: layer.contoursAlpha,
+          matrix: frameParams.matrix,
+          view_xy_scaler: frameParams.viewXYScaler,
+          kde: kde,
+          background_color: frameParams.backgroundColor,
           category_colors: categoryColors,
         });
-
-        // Check if downsampling is enabled
-        // Normalize the maxPoints value: null, Infinity, NaN, or negative disable downsampling.
-        // 0 is a valid request to render zero points (flows through the compacted path,
-        // which resets indirect args and draws no instances).
-        const maxPoints = props.downsampleMaxPoints;
-        const userMaxPoints =
-          maxPoints === null || maxPoints === Infinity || !Number.isFinite(maxPoints) || maxPoints < 0
-            ? null
-            : maxPoints;
-        // ``"All"`` (userMaxPoints == null) MUST draw every point, no
-        // matter how large N is — sampling silently drops sparse regions
-        // (a 322 M Europe-wide dataset rendered with a 50 M density cap
-        // showed only Germany/Austria/CZ/Finland; UK/France/Spain/Italy
-        // got dropped because density_sample favoured the densest areas).
-        // Split the draw into pixel-area-bounded command buffers to avoid
-        // Metal's watchdog without dropping points or changing their size.
-        const effectiveMaxPoints = userMaxPoints;
-        const useDownsampling = effectiveMaxPoints !== null && count > effectiveMaxPoints;
-
-        if (count > 1_000_000 && !(globalThis as any).__atlasRenderDiagLogged) {
-          (globalThis as any).__atlasRenderDiagLogged = true;
-          console.log(
-            `[atlas-renderdiag] count=${count} useDownsampling=${useDownsampling} effectiveMaxPoints=${effectiveMaxPoints} mode=${props.mode} densityWeight=${props.downsampleDensityWeight} skipDownsample=${props.skipDownsampleCompute} usePacked=${props.xPacked != null}`,
-          );
-        }
-
-        if (useDownsampling) {
-          const wantsDensityOverlay = props.mode == "density" && (props.densityAlpha > 0 || props.contoursAlpha > 0);
-          const wantsDensityWeighting = props.downsampleDensityWeight > 0;
-
-          // accumulate + blur populate ``blur_buffer`` which the
-          // ``downsample_viewport_cull`` pass then reads to weight per-point
-          // acceptance. Because ``downsample`` now submits its own command
-          // buffers directly (per-pass + per-chunk to stay under Metal's
-          // 5 s wall-clock watchdog at 322 M points), we must finish + submit
-          // the accumulate/blur encoder BEFORE the first downsample submit —
-          // otherwise the cull pass races on a stale (zero on first frame)
-          // ``blur_buffer``, every point sees density ≈ 0, and the
-          // probabilistic acceptance produces a visually empty scatter.
-          if (wantsDensityWeighting || wantsDensityOverlay) {
-            const preEncoder = device.createCommandEncoder();
-            accumulate(preEncoder);
-            gaussianBlur(preEncoder);
-            device.queue.submit([preEncoder.finish()]);
-          }
-
-          const downsampleConfig: DownsampleConfig = {
-            maxPoints: effectiveMaxPoints!,
-            densityWeight: wantsDensityWeighting ? props.downsampleDensityWeight : 0,
-            frameSeed: 42,
-          };
-
-          // ``downsample`` internally submits 3 passes × ~K chunks (typically
-          // 3 × 5 = 15 cmd buffers at 322 M) so each one stays under the Metal
-          // watchdog. WebGPU queue ordering keeps the cull → sample → compact
-          // → drawIndirect dependency chain intact across the separate submits.
-          if (!props.skipDownsampleCompute) {
-            downsample(downsampleConfig);
-          }
-
-          const drawEncoder = device.createCommandEncoder();
-          drawPointsCompacted(drawEncoder);
-          if (wantsDensityOverlay) {
-            drawDensityMap(drawEncoder);
-          }
-          gammaCorrection(drawEncoder, textureView);
-          device.queue.submit([drawEncoder.finish()]);
-        } else {
-          // Only the first chunk clears; later chunks additively blend.
-          // A fixed instance count is unsafe when large points overlap
-          // at world zoom, especially on high-DPI displays.
-          const DRAW_CHUNK_INSTANCES = pointDrawChunkSize(props.pointSize);
-          const totalChunks = count > 0 ? Math.max(1, Math.ceil(count / DRAW_CHUNK_INSTANCES)) : 1;
-          if (count > 0) {
-            for (let chunk = 0; chunk < totalChunks; chunk++) {
-              const instanceFirst = chunk * DRAW_CHUNK_INSTANCES;
-              const instanceCount = Math.min(DRAW_CHUNK_INSTANCES, count - instanceFirst);
-              if (instanceCount <= 0) break;
-              const enc = device.createCommandEncoder();
-              drawPoints(enc, instanceFirst, instanceCount, chunk === 0);
-              device.queue.submit([enc.finish()]);
-            }
-          } else {
-            // Even at count==0 we still need a single render pass to
-            // clear the colour attachment so the gamma stage doesn't
-            // sample stale contents.
-            const enc = device.createCommandEncoder();
-            drawPoints(enc, 0, 0, true);
-            device.queue.submit([enc.finish()]);
-          }
-
-          const tailEncoder = device.createCommandEncoder();
-          if (props.mode == "density") {
-            if (props.densityAlpha > 0 || props.contoursAlpha > 0) {
-              accumulate(tailEncoder);
-              gaussianBlur(tailEncoder);
-              drawDensityMap(tailEncoder);
-            }
-          }
-          gammaCorrection(tailEncoder, textureView);
-          device.queue.submit([tailEncoder.finish()]);
-        }
       },
+  );
+  return { bindGroups, updateUniforms };
+}
+
+/** The effective max points of a points layer, or null if downsampling is disabled.
+ *  null, Infinity, or invalid values (<=0, NaN) disable downsampling. */
+function effectiveMaxPoints(layer: RendererLayer): number | null {
+  const maxPoints = layer.downsampleMaxPoints;
+  return maxPoints === null || !Number.isFinite(maxPoints) || maxPoints <= 0 ? null : maxPoints;
+}
+
+/** Whether a layer may need its source's density, regardless of its per-frame opacity
+ *  (so the density buffers aren't reallocated when, e.g., zooming changes a density layer's alpha). */
+function layerMayNeedDensity(layer: RendererLayer, count: number): boolean {
+  return layer.type == "density" || layerNeedsDensity(layer, count);
+}
+
+/** Whether a layer needs its source's density in this frame. `visibleBound` is an upper bound of the number of
+ *  points in the viewport: points layers only downsample (with the density) if more points than their max points may
+ *  be visible (otherwise downsampling accepts all the visible points, the same as culling). */
+function layerNeedsDensity(layer: RendererLayer, count: number, visibleBound: number = count): boolean {
+  if (layer.type == "density") {
+    return layer.densityAlpha > 0 || layer.contoursAlpha > 0;
+  }
+  // Points layers use the density for density-based downsampling.
+  let maxPoints = effectiveMaxPoints(layer);
+  return maxPoints !== null && count > maxPoints && visibleBound > maxPoints;
+}
+
+/** An upper bound of the number of points of a source (matching its mask) within `margin` of the viewport (all of
+ *  them until the grid of the source is available). The grid counts all the points, so it bounds the masked ones. */
+function visiblePointsBound(source: SourceState, matrix: Matrix3, margin: number): number {
+  let count = source.buffers.count.value;
+  let grid = source.grid.value;
+  return grid == null
+    ? count
+    : Math.min(count, Math.ceil(visibleFraction(grid, matrix, margin) * source.buffers.allCount.value));
+}
+
+/** An upper bound of the size of a points layer's footprint, in clip space. */
+function pointsCullMargin(layer: RendererLayer, frame: FrameResources): number {
+  return ((layer.pointSize + 1) * 2) / Math.min(frame.fbWidth.value, frame.fbHeight.value);
+}
+
+function makePointsLayerCommand(
+  df: Dataflow,
+  device: DataflowNode<GPUDevice>,
+  module: DataflowNode<GPUShaderModule>,
+  frame: FrameResources,
+  source: SourceState,
+  density: DensityState,
+  inputs: LayerInputs,
+): DataflowNode<LayerEncoder> {
+  let dataBuffers = source.buffers;
+  let { bindGroups, updateUniforms } = makeLayerResources(df, device, frame, dataBuffers, density.buffers, inputs);
+
+  // (Sized for all the points, so a filter doesn't reallocate them.)
+  let downsampleResources = makeDownsampleResources(df, device, dataBuffers.allCount);
+  let drawPoints = makeDrawPointsCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    dataBuffers,
+    frame.textures,
+    frame.chunkIndexBuffer,
+  );
+  let drawPointsDownsampled = makeDrawPointsDownsampledCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    downsampleResources,
+    frame.textures,
+    frame.chunkIndexBuffer,
+  );
+  let downsample = makeDownsampleCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    // The density that weights the sampling: its first (vertical) blur pass, not the final density. That is enough to
+    // weight the sampling, and a points layer's own density only computes that pass (see `firstPassOnly`).
+    density.buffers.swapBuffer,
+    downsampleResources,
+    dataBuffers.count,
+  );
+
+  return df.derive(
+    [updateUniforms, drawPoints, drawPointsDownsampled, downsample],
+    (updateUniforms, drawPoints, drawPointsDownsampled, downsample) => (encoder, layer, frameParams, flushEncoder) => {
+      if (!pointsLayerVisible(layer)) {
+        return encoder;
+      }
+      updateUniforms(layer, frameParams);
+      let margin = pointsCullMargin(layer, frame);
+      // The fraction of the points in the viewport (and the footprint margin), from the grid of all the points of the
+      // source: an upper bound for all of them, and an estimate for the points in a mask.
+      let fraction = source.grid.value != null ? visibleFraction(source.grid.value, frameParams.matrix, margin) : 1;
+      if (fraction == 0) {
+        return encoder;
+      }
+
+      if (frameParams.downsampledLayers.has(layer.key)) {
+        // Downsample with the shared density (computed before the layers are drawn, see `render`): fill the accepted
+        // point indices and the indirect draw arguments, then draw them.
+        downsample.downsample(encoder, {
+          maxPoints: effectiveMaxPoints(layer)!,
+          densityWeight: layer.downsampleDensityWeight,
+          densityGroupCount: Math.ceil(density.categoryCount / 4),
+        });
+        drawPointsDownsampled(encoder);
+        return encoder;
+      } else if (fraction < CULL_THRESHOLD) {
+        // Most points are outside the viewport: cull them and draw the rest. (Otherwise drawing all the points is
+        // faster: a direct draw overlaps with the previous render pass, which the indirect draw doesn't.)
+        downsample.cull(encoder);
+        drawPointsDownsampled(encoder);
+        return encoder;
+      } else {
+        return drawPoints(encoder, layer.pointSize, flushEncoder);
+      }
+    },
+  );
+}
+
+/** Whether a points layer draws anything (its points' alpha is not zero). */
+function pointsLayerVisible(layer: RendererLayer): boolean {
+  return layer.pointAlpha * layer.pointsAlpha > 0;
+}
+
+/** Cull points (without downsampling) if fewer than this fraction of them may be in the viewport. */
+const CULL_THRESHOLD = 0.5;
+
+function makeDensityLayerCommand(
+  df: Dataflow,
+  device: DataflowNode<GPUDevice>,
+  module: DataflowNode<GPUShaderModule>,
+  frame: FrameResources,
+  source: SourceState,
+  density: DensityState,
+  inputs: LayerInputs,
+): DataflowNode<LayerEncoder> {
+  let { bindGroups, updateUniforms } = makeLayerResources(df, device, frame, source.buffers, density.buffers, inputs);
+  let drawDensityMap = makeDrawDensityMapCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    frame.textures,
+    density.buffers.densityBuffer,
+    frame.densityWidth,
+    frame.densityHeight,
+    frame.visibleRect,
+  );
+
+  return df.derive(
+    [updateUniforms, drawDensityMap],
+    (updateUniforms, drawDensityMap) => (encoder, layer, frameParams) => {
+      if (!layerNeedsDensity(layer, 0)) {
+        return encoder;
+      }
+      // The shared density was computed before the layers are drawn (see `render`).
+      updateUniforms(layer, frameParams);
+      drawDensityMap(encoder);
+      return encoder;
+    },
   );
 }
 
@@ -863,16 +1295,18 @@ function makeDensityMapCommand(
   df: Dataflow,
   device: DataflowNode<GPUDevice>,
   module: DataflowNode<GPUShaderModule>,
+  layouts: DataflowNode<BindGroupLayouts>,
   uniforms: ModuleUniforms,
   width: DataflowNode<number>,
   height: DataflowNode<number>,
   radius: DataflowNode<number>,
   matrix: DataflowNode<Matrix3>,
   dataBuffers: DataBuffers,
+  useF16: boolean = true,
 ): DataflowNode<() => Promise<Float32Array>> {
-  let auxiliaryResources = makeAuxiliaryResources(df, device, width, height, width, height, df.value(1));
-  let bindGroups = makeBindGroups(df, device, uniforms.buffer, dataBuffers, auxiliaryResources);
-  let accumulate = makeAccumulateCommand(df, device, module, bindGroups, dataBuffers, auxiliaryResources);
+  let densityBuffers = makeDensityBuffers(df, device, width, height, df.value(1), null, false, useF16);
+  let bindGroups = makeBindGroups(df, device, layouts, uniforms.buffer, dataBuffers, densityBuffers);
+  let accumulate = makeAccumulateCommand(df, device, module, bindGroups, dataBuffers, densityBuffers);
   let gaussianBlur = makeGaussianBlurCommand(df, device, module, bindGroups, width, height, df.value(1));
 
   return df.derive(
@@ -886,57 +1320,64 @@ function makeDensityMapCommand(
       matrix,
       accumulate,
       gaussianBlur,
-      auxiliaryResources.countBuffer,
+      densityBuffers.densityBuffer,
     ],
-    (device, width, height, count, updateUniforms, radius, matrix, accumulate, gaussianBlur, countBuffer) => () => {
+    (device, width, height, count, updateUniforms, radius, matrix, accumulate, gaussianBlur, densityBuffer) => () => {
       let encoder = device.createCommandEncoder();
-      let kde_coeffs = kdeConfig(radius);
+      let kde = kdeConfig(radius);
       updateUniforms({
+        ...emptyUniforms(),
         count: count,
         category_count: 1,
         framebuffer_width: width,
         framebuffer_height: height,
         density_width: width,
         density_height: height,
-        gamma: 1,
-        point_size: 0,
-        point_alpha: 0,
-        points_alpha: 0,
-        density_scaler: 0,
-        quantization_step: 0,
-        density_alpha: 0,
-        contours_alpha: 0,
         matrix: matrix,
-        view_xy_scaler: [1, 1],
-        kde_causal: kde_coeffs.kde_causal,
-        kde_anticausal: kde_coeffs.kde_anticausal,
-        kde_a: kde_coeffs.kde_a,
-        background_color: [0, 0, 0, 0],
-        category_colors: [],
+        kde: kde,
       });
       accumulate(encoder);
       gaussianBlur(encoder);
 
-      let outputBuffer = device.createBuffer({
-        size: width * height * 2,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      });
-      encoder.copyBufferToBuffer(countBuffer, 0, outputBuffer, 0, width * height * 2);
+      // The density has one category: the first lane of each vec4<f16> (or vec4<f32> in fallback mode).
+      let size = width * height * (useF16 ? 8 : 16);
+      let outputBuffer = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      encoder.copyBufferToBuffer(densityBuffer, 0, outputBuffer, 0, size);
       device.queue.submit([encoder.finish()]);
-      return outputBuffer.mapAsync(GPUMapMode.READ, 0, width * height * 2).then(() => {
-        return convertFloat16ToFloat32Array(outputBuffer.getMappedRange());
-      });
+      return outputBuffer.mapAsync(GPUMapMode.READ, 0, size).then(
+        () => {
+          let mapped = outputBuffer.getMappedRange();
+          let result: Float32Array;
+          if (useF16) {
+            result = convertFloat16ToFloat32Array(mapped, 4);
+          } else {
+            let view = new Float32Array(mapped);
+            result = new Float32Array(width * height);
+            for (let i = 0; i < result.length; i++) {
+              result[i] = view[i * 4];
+            }
+          }
+          outputBuffer.destroy();
+          return result;
+        },
+        (error) => {
+          outputBuffer.destroy();
+          throw error;
+        },
+      );
     },
   );
 }
 
-function convertFloat16ToFloat32Array(inputs: ArrayBuffer): Float32Array {
+/** Convert every `stride`-th f16 to f32. */
+function convertFloat16ToFloat32Array(inputs: ArrayBuffer, stride: number = 1): Float32Array {
   let view = new Uint16Array(inputs);
-  let result = new Uint32Array(view.length);
-  for (let i = 0; i < view.length; i++) {
-    let t1 = view[i] & 0x7fff;
-    let t2 = view[i] & 0x8000;
-    let t3 = view[i] & 0x7c00;
+  let result = new Uint32Array(Math.floor(view.length / stride));
+  for (let i = 0; i < result.length; i++) {
+    let h = view[i * stride];
+    let t1 = h & 0x7fff;
+    let t2 = h & 0x8000;
+    let t3 = h & 0x7c00;
     t1 <<= 13;
     t2 <<= 16;
     t1 += 0x38000000;

@@ -228,26 +228,21 @@ test.describe("Basemap Alignment", () => {
     // are densely distributed across central Europe, so the center of the
     // default viewport (which auto-fits to the data extent) should contain
     // drawn pixels.
-    const result = await page.evaluate(() => {
+    const result = await page.evaluate(async () => {
       const webgpuUnavailable = document.body.textContent?.includes("WebGPU is unavailable") ?? false;
       const canvases = document.querySelectorAll("canvas");
-      // Find the scatter/WebGPU canvas (not the MapLibre one)
+      // Find the scatter/WebGPU canvas (not MapLibre, not the 2D label or scale-legend canvases)
       for (const canvas of canvases) {
         if (canvas.classList.contains("maplibregl-canvas")) continue;
         if (canvas.classList.contains("mapboxgl-canvas")) continue;
+        if (canvas.width <= 100 || canvas.height <= 100) continue;
+        if (canvas.style.zIndex === "2") continue;
 
-        const ctx =
-          canvas.getContext("2d", { willReadFrequently: true }) ??
-          canvas.getContext("webgl2") ??
-          canvas.getContext("webgl");
-
-        if (!ctx) continue;
-
-        // For 2D context, sample the center region
-        if ("getImageData" in ctx) {
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (ctx) {
           const cx = Math.floor(canvas.width / 2);
           const cy = Math.floor(canvas.height / 2);
-          const size = 100; // sample a 100x100 region around center
+          const size = 100;
           const imageData = ctx.getImageData(cx - size / 2, cy - size / 2, size, size);
           let nonTransparent = 0;
           for (let i = 3; i < imageData.data.length; i += 4) {
@@ -262,12 +257,31 @@ test.describe("Basemap Alignment", () => {
           };
         }
 
-        // For WebGL, just verify the canvas is sized and rendered
+        // WebGPU canvas: read pixels through the overridden toDataURL() hook.
+        const url = canvas.toDataURL();
+        const img = new Image();
+        await new Promise<void>((res, rej) => {
+          img.onload = () => res();
+          img.onerror = (e) => rej(new Error(String(e)));
+          img.src = url;
+        });
+        const sampleW = 400;
+        const sampleH = 300;
+        const scratch = document.createElement("canvas");
+        scratch.width = sampleW;
+        scratch.height = sampleH;
+        const sctx = scratch.getContext("2d", { willReadFrequently: true })!;
+        sctx.drawImage(img, 0, 0, sampleW, sampleH);
+        const data = sctx.getImageData(0, 0, sampleW, sampleH).data;
+        let nonTransparent = 0;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i] > 0) nonTransparent++;
+        }
         return {
           width: canvas.width,
           height: canvas.height,
-          sampledPixels: -1, // can't easily sample WebGL
-          nonTransparentPixels: -1,
+          sampledPixels: sampleW * sampleH,
+          nonTransparentPixels: nonTransparent,
           webgpuUnavailable,
         };
       }

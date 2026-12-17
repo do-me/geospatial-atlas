@@ -332,6 +332,12 @@ def duckdb_literal(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
+def _fetchone(con: duckdb.DuckDBPyConnection, sql: str):
+    """DuckDB 2.0-compatible single-row fetch that leaves the connection clean."""
+    rows = con.sql(sql).limit(1).fetchall()
+    return rows[0] if rows else None
+
+
 def fast_load_parquet(
     path: str,
     *,
@@ -476,11 +482,12 @@ def fast_load_parquet(
         emit("bounds_pre", 9.0, "Reading bounds from parquet metadata")
         x_src, y_src = coord_source_for_bounds
         try:
-            row = con.sql(
+            row = _fetchone(
+                con,
                 f"SELECT MIN({quote_ident(x_src)}), MAX({quote_ident(x_src)}), "
                 f"MIN({quote_ident(y_src)}), MAX({quote_ident(y_src)}) "
-                f"FROM {read}"
-            ).fetchone()
+                f"FROM {read}",
+            )
             if row is not None and all(v is not None for v in row):
                 x_min, x_max, y_min, y_max = (float(v) for v in row)
                 if x_max > x_min:
@@ -527,10 +534,11 @@ def fast_load_parquet(
                     f"APPROX_COUNT_DISTINCT({quote_ident(c)}) AS {quote_ident(c)}"
                     for c in varchar_cols
                 )
-                row = con.sql(
+                row = _fetchone(
+                    con,
                     f"WITH s AS (SELECT * FROM {read} LIMIT {int(enum_sample_rows)}) "
-                    f"SELECT {sel} FROM s"
-                ).fetchone()
+                    f"SELECT {sel} FROM s",
+                )
                 survivors = (
                     [
                         c
@@ -548,7 +556,7 @@ def fast_load_parquet(
                         f"APPROX_COUNT_DISTINCT({quote_ident(c)}) AS {quote_ident(c)}"
                         for c in survivors
                     )
-                    row = con.sql(f"SELECT {sel} FROM {read}").fetchone()
+                    row = _fetchone(con, f"SELECT {sel} FROM {read}")
                     keepers = (
                         [
                             c
@@ -565,7 +573,7 @@ def fast_load_parquet(
                             f"LIST(DISTINCT {quote_ident(c)}) FILTER (WHERE {quote_ident(c)} IS NOT NULL) AS {quote_ident(c)}"
                             for c in keepers
                         )
-                        listed = con.sql(f"SELECT {sel} FROM {read}").fetchone()
+                        listed = _fetchone(con, f"SELECT {sel} FROM {read}")
                         if listed is not None:
                             for col, values in zip(keepers, listed):
                                 if values and 0 < len(values) <= enum_threshold:
@@ -717,21 +725,22 @@ def fast_load_parquet(
     emit("load", 10.0, detail)
     if is_view:
         # CREATE VIEW is a metadata-only operation — no scan, < 10 ms.
-        con.execute(sql)
+        con.sql(sql)
     else:
         _run_with_progress(con, sql, emit)
 
     emit("count", 80.0, "Counting rows")
-    row_count = con.sql(f"SELECT COUNT(*) FROM {quote_ident(table)}").fetchone()[0]
+    row_count = _fetchone(con, f"SELECT COUNT(*) FROM {quote_ident(table)}")[0]
 
     if x_bounds is None or y_bounds is None:
         emit("bounds", 90.0, "Computing bounding box (post-CTAS fallback)")
         try:
-            row = con.sql(
+            row = _fetchone(
+                con,
                 f"SELECT MIN({quote_ident(x_out)}), MAX({quote_ident(x_out)}), "
                 f"MIN({quote_ident(y_out)}), MAX({quote_ident(y_out)}) "
-                f"FROM {quote_ident(table)}"
-            ).fetchone()
+                f"FROM {quote_ident(table)}",
+            )
             if row is not None and all(v is not None for v in row):
                 x_min, x_max, y_min, y_max = (float(v) for v in row)
                 if x_max > x_min:
@@ -843,7 +852,7 @@ def _run_with_progress(
 
     def _worker() -> None:
         try:
-            con.execute(sql)
+            con.sql(sql)
         except BaseException as e:
             err.append(e)
 

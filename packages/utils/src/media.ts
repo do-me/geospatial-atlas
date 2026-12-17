@@ -92,7 +92,45 @@ export function detectImageMimeType(data: Uint8Array): string | null {
   ) {
     return "image/webp";
   }
+  return detectHeifMimeType(data);
+}
+
+const AVIF_BRANDS = ["avif", "avis"];
+const HEIC_BRANDS = ["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"];
+const HEIF_BRANDS = ["mif1", "msf1"];
+
+// Real `ftyp` boxes list a handful of brands (typically under 64 bytes), but
+// the size field comes from the data itself. Cap how far we read so a corrupt
+// or malicious size can't make us scan an entire multi-megabyte payload.
+const MAX_FTYP_SCAN_BYTES = 256;
+
+// HEIF and AVIF share the ISO BMFF container with MP4 and M4A, so only the
+// brands in the `ftyp` box tell them apart.
+function detectHeifMimeType(data: Uint8Array): string | null {
+  let brands = ftypBrands(data);
+  if (brands.some((brand) => AVIF_BRANDS.includes(brand))) return "image/avif";
+  if (brands.some((brand) => HEIC_BRANDS.includes(brand))) return "image/heic";
+  if (brands.some((brand) => HEIF_BRANDS.includes(brand))) return "image/heif";
   return null;
+}
+
+/** The major and compatible brands of a leading ISO BMFF `ftyp` box. */
+function ftypBrands(data: Uint8Array): string[] {
+  if (data.length < 12 || fourCC(data, 4) !== "ftyp") {
+    return [];
+  }
+  let brands = [fourCC(data, 8)];
+  // Compatible brands follow the 4-byte minor version at offset 12.
+  let boxSize = ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) >>> 0;
+  let end = Math.min(data.length, boxSize, MAX_FTYP_SCAN_BYTES);
+  for (let offset = 16; offset + 4 <= end; offset += 4) {
+    brands.push(fourCC(data, offset));
+  }
+  return brands;
+}
+
+function fourCC(data: Uint8Array, offset: number): string {
+  return String.fromCharCode(data[offset], data[offset + 1], data[offset + 2], data[offset + 3]);
 }
 
 /** Detect the audio MIME type from magic bytes, falling back to the file
@@ -101,13 +139,11 @@ export function detectImageMimeType(data: Uint8Array): string | null {
 export function detectAudioMimeType(data: Uint8Array, path?: string): string | null {
   let container = detectAudioContainer(data);
   if (container != null) return container;
-  // Check for MPEG audio / AAC ADTS frames (both share the 0xff sync byte).
-  // Top 11 bits = sync word (0xffe0 mask). Layer bits (bits 1-2 of second byte):
-  //   00 = AAC (ADTS), non-zero = MPEG audio (MP3/MP2/MP1).
-  if (data.length >= 2 && data[0] === 0xff && (data[1] & 0xe0) === 0xe0) {
-    const layer = (data[1] >> 1) & 0x03;
-    return layer === 0 ? "audio/aac" : "audio/mpeg";
-  }
+  // MPEG audio and AAC ADTS frames have no magic bytes, only a sync word at the
+  // start of each frame. 0xff padding and other binary data can start with the
+  // same bits, so the rest of the header must also be valid.
+  if (isAdtsHeader(data)) return "audio/aac";
+  if (isMpegAudioHeader(data)) return "audio/mpeg";
   // Attempt to infering from path extension
   if (path) {
     const ext = path.split(".").pop()?.toLowerCase();
@@ -129,6 +165,21 @@ export function detectAudioMimeType(data: Uint8Array, path?: string): string | n
     }
   }
   return null;
+}
+
+// 12-bit sync word, layer 00, and a sampling frequency index below 13.
+function isAdtsHeader(data: Uint8Array): boolean {
+  return data.length >= 3 && data[0] === 0xff && (data[1] & 0xf6) === 0xf0 && ((data[2] >> 2) & 0x0f) < 13;
+}
+
+// 11-bit sync word, then no reserved version, layer, bitrate or sample rate.
+function isMpegAudioHeader(data: Uint8Array): boolean {
+  if (data.length < 3 || data[0] !== 0xff || (data[1] & 0xe0) !== 0xe0) return false;
+  const version = (data[1] >> 3) & 0x03;
+  const layer = (data[1] >> 1) & 0x03;
+  const bitrate = data[2] >> 4;
+  const sampleRate = (data[2] >> 2) & 0x03;
+  return version !== 0b01 && layer !== 0b00 && bitrate !== 0x0f && sampleRate !== 0b11;
 }
 
 function detectAudioContainer(data: Uint8Array): string | null {

@@ -9,8 +9,32 @@ manually; this fork does not publish Python or npm packages — see
 
 ## Unreleased
 
-Synchronized with `apple/embedding-atlas` through `24f30fa` (seven commits
-since the previous upstream merge). Desktop version remains v0.0.10.
+Synchronized with `apple/embedding-atlas` v0.28.0 (`54e2011`, 31 commits since
+`24f30fa`). Desktop version remains v0.0.10.
+
+- Adopt upstream multi-layer support for `EmbeddingView` / `EmbeddingViewMosaic`
+  (points, density, and canvas-rendered labels layers, SQL expression fields,
+  layer presets, spec editor, and `ColorPicker`), plus `overlay` and
+  `focusRequest` viewer props.
+- Adopt upstream's faster WebGPU renderer (GPU spatial grid sorting, viewport
+  culling, fused workgroup-reduced compaction, chunked indexed indirect draws,
+  area-coverage point rendering, `TableStore` with GPU bitset filter masks,
+  client-side `dataStats`, and SQL-expression `color_scale.ts`), superseding
+  fork-only workarounds (`category_column.ts` legend sorting, `queryApproximateDensity`,
+  `wg_config.ts`, and u32 unpack).
+- Retain all Geospatial Atlas features: MapLibre GL + PMTiles basemap, Mercator
+  Y projection, transparent GIS canvas blending, GeocoderSearch, basemap UI
+  controls, GIS auto-detection and WKB extraction, `shader-f16` → `f32` fallback,
+  deferred GPU resource cleanup and device-loss recovery, `streamingRestConnector`
+  (updated for `@uwdata/mosaic-core` `ArrowIPCBytes`), large-dataset GPU draw
+  chunking / sort guards, wide-integer table display, DuckDB 2.0 fast-load
+  compatibility, MCP Streamable HTTP + geo tools, and desktop packaging.
+- Adopt upstream UMAP 0.6 Rust/WebGPU port, `--category` / `default_charts_config`
+  backend options (wired into the GIS fast path as well), `HUGEINT` /
+  `TIMESTAMP_*` DuckDB type support, compressed JSON / query-string URL loading,
+  and `scripts/wasm-bindgen.sh`.
+
+Previously synchronized through `24f30fa`:
 
 - Fix notebook `selection(format="predicate")` to return the current SQL
   predicate, or `None` when no filter is active.
