@@ -436,15 +436,13 @@ export function geoTools(store: EmbeddingAtlasStore, delegate: ModelContextDeleg
           updateChartState(store, chartId, { brush: undefined });
           return jsonResponse({ applied: "clear" });
         }
-        // Chart brush is stored in projected coords (matching internalDataY)
-        const isGis = !!spec?.data?.isGis;
-        const projS = isGis ? projectLat(params.south) : params.south;
-        const projN = isGis ? projectLat(params.north) : params.north;
+        // Brush coordinates are stored in unprojected data units (lon, lat);
+        // EmbeddingViewMosaic filters raw SQL columns and EditableRectangle projects via pointLocation.
         const brush = {
           xMin: params.west,
           xMax: params.east,
-          yMin: projS,
-          yMax: projN,
+          yMin: params.south,
+          yMax: params.north,
         };
         updateChartState(store, chartId, { brush });
 

@@ -132,6 +132,26 @@ export function stdev(values: Float32Array): number {
     sum += d;
     sumSq += d * d;
   }
+  if (!Number.isFinite(sumSq)) {
+    // Fallback when inputs contain NaN / Infinity: ignore non-finite values.
+    let count = 0;
+    sum = 0;
+    sumSq = 0;
+    shift = 0;
+    for (let i = 0; i < n; i++) {
+      let v = values[i];
+      if (!Number.isFinite(v)) continue;
+      if (count === 0) shift = v;
+      let d = v - shift;
+      sum += d;
+      sumSq += d * d;
+      count++;
+    }
+    if (count === 0) return 0;
+    let m = sum / count;
+    let variance = sumSq / count - m * m;
+    return Math.sqrt(variance > 0 ? variance : 0);
+  }
   let m = sum / n;
   let variance = sumSq / n - m * m;
   return Math.sqrt(variance > 0 ? variance : 0);

@@ -157,6 +157,17 @@ def test_id_column_is_zero_based_and_dense(latlon_parquet):
     rows = con.sql(
         f'SELECT "{res.id_column}" FROM "{res.table}" ORDER BY "{res.id_column}"'
     ).fetchall()
+    # Verify id_column is 32-bit UINTEGER so TableStore's key array stays under
+    # Chromium's 2 GiB single-ArrayBuffer cap even above 268M rows.
+    id_type = (
+        con.sql(
+            f"SELECT data_type FROM information_schema.columns "
+            f"WHERE table_name = '{res.table}' AND column_name = '{res.id_column}'"
+        )
+        .limit(1)
+        .fetchall()[0][0]
+    )
+    assert id_type.upper() == "UINTEGER"
     assert [r[0] for r in rows] == list(range(n))
 
 

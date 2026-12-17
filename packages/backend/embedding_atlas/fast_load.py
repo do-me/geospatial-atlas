@@ -422,11 +422,13 @@ def fast_load_parquet(
     has_frn_collision = any(c.lower() == "file_row_number" for c in columns)
     if has_frn_collision:
         read = f"read_parquet({duckdb_literal(str(path))})"
-        id_expr = "ROW_NUMBER() OVER ()"
+        # UINTEGER (4 B/row, up to 4.29B rows) keeps TableStore's key array
+        # under Chromium's 2 GiB single-ArrayBuffer cap even past 268M rows.
+        id_expr = "(ROW_NUMBER() OVER ())::UINTEGER"
         passthrough = "*"
     else:
         read = f"read_parquet({duckdb_literal(str(path))}, file_row_number=true)"
-        id_expr = "file_row_number"
+        id_expr = "file_row_number::UINTEGER"
         # Drop the virtual column from SELECT * so we don't surface it
         # twice (once raw, once aliased).
         passthrough = "* EXCLUDE (file_row_number)"

@@ -291,8 +291,9 @@ def _fast_load(
     is_gis = props.get("data", {}).get("projection", {}).get("isGis", False)
     if is_gis:
         y_expr = (
-            f'((LN(TAN(PI()/4 + LEAST(GREATEST("{result.y_column}", -85.05112878), 85.05112878) '
-            f"* PI() / 360)) * 180 / PI()))::FLOAT"
+            f'(CASE WHEN "{result.y_column}" IS NULL OR isnan("{result.y_column}") THEN \'NaN\'::FLOAT '
+            f'ELSE (LN(TAN(PI()/4 + LEAST(GREATEST("{result.y_column}", -85.05112878), 85.05112878) '
+            f"* PI() / 360)) * 180 / PI())::FLOAT END)::FLOAT"
         )
     else:
         y_expr = f'("{result.y_column}")::FLOAT'

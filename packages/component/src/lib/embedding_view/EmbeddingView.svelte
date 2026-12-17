@@ -115,12 +115,14 @@
     // the data changes), and the function (a layer's own function is identified by the layer, not by the function,
     // so an inline function that changes on every render doesn't regenerate the labels). Labels layers don't upload
     // their data to the renderer: label generation uploads it temporarily.
+    let gis = isGis;
     let query = {
       data: ownData ? `layer:${id}` : "main",
       fn: ownFunction ? `layer:${id}` : null,
       cacheKey,
       stopWords,
       densityThreshold: layer.densityThreshold ?? null,
+      isGis: gis,
     };
     let queryKey = JSON.stringify(query);
     // Labels of the main data are generated once (streaming data doesn't regenerate them); labels of a layer's own
@@ -136,7 +138,11 @@
       // The cache is specific to the component's data (see `cache`): its main labels are identified by the stop
       // words; other labels need a `cacheKey`.
       persistKey:
-        cacheKey != null ? { cacheKey, stopWords } : !ownData && !ownFunction ? { data: "main", stopWords } : null,
+        cacheKey != null
+          ? { cacheKey, stopWords, isGis: gis }
+          : !ownData && !ownFunction
+            ? { data: "main", stopWords, isGis: gis }
+            : null,
       densityThreshold: layer.densityThreshold ?? null,
       // Wait for data (e.g., streaming data that starts empty): labels of the main data are generated once.
       ready: data.x.length > 0,

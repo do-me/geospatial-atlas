@@ -54,6 +54,7 @@ describe("jsTypeFromDBType", () => {
   test("classifies string, list, and date types", () => {
     expect(jsTypeFromDBType("VARCHAR")).toBe("string");
     expect(jsTypeFromDBType("BOOLEAN")).toBe("string");
+    expect(jsTypeFromDBType("ENUM('a', 'b')")).toBe("string");
     expect(jsTypeFromDBType("VARCHAR[3]")).toBe("string[]");
     expect(jsTypeFromDBType("TEXT[]")).toBe("string[]");
     expect(jsTypeFromDBType("TIMESTAMP")).toBe("Date");

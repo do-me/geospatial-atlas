@@ -1,6 +1,11 @@
 import { describe, expect, test } from "vitest";
 
-import { approximateDensity2D, approximateDensity2DByCategory, median } from "../src/lib/embedding_view/statistics.js";
+import {
+  approximateDensity2D,
+  approximateDensity2DByCategory,
+  median,
+  stdev,
+} from "../src/lib/embedding_view/statistics.js";
 
 /** A straightforward implementation, for comparison. */
 function naiveByCategory(x: Float32Array, y: Float32Array, c: Uint8Array, binWidth: number, xs: number, ys: number) {
@@ -104,5 +109,13 @@ describe("median", () => {
       let actual = median(values);
       expect(Object.is(actual, expected) || actual == expected).toBe(true);
     }
+  });
+});
+
+describe("stdev", () => {
+  test("ignores NaN and Infinity values", () => {
+    expect(stdev(new Float32Array([1, 2, 3, NaN, Infinity]))).toBeCloseTo(Math.sqrt(2 / 3), 5);
+    expect(stdev(new Float32Array([NaN, 1, 2, 3]))).toBeCloseTo(Math.sqrt(2 / 3), 5);
+    expect(stdev(new Float32Array([NaN, Infinity]))).toBe(0);
   });
 });

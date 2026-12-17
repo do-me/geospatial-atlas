@@ -6,7 +6,9 @@ import type { BindGroups } from "./bind_groups.js";
 import type { DataBuffers, DensityBuffers } from "./renderer.js";
 
 const WORKGROUP_SIZE_X = 64;
-const WORKGROUP_MAX_COUNT_X = 64;
+// 64 * 1024 = 65536 threads per row (matches DISPATCH_2D_STRIDE) so datasets above
+// 268.4M points never exceed WebGPU's 65,535 maxComputeWorkgroupsPerDimension.
+const WORKGROUP_MAX_COUNT_X = 1024;
 
 export function makeAccumulateCommand(
   df: Dataflow,

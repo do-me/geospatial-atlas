@@ -21,7 +21,7 @@ export type JSType = "string" | "number" | "string[]" | "Date";
 export function jsTypeFromDBType(dbType: string): JSType | null {
   if (numberTypes.has(dbType) || decimalTypeRegex.test(dbType)) {
     return "number";
-  } else if (stringTypes.has(dbType)) {
+  } else if (stringTypes.has(dbType) || dbType.startsWith("ENUM(")) {
     return "string";
   } else if (dateTypes.has(dbType)) {
     return "Date";

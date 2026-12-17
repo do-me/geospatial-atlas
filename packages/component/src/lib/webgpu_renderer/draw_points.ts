@@ -93,9 +93,7 @@ export function makeDrawPointsCommand(
       (encoder, pointSize, flushEncoder) => {
         const totalChunks = count > 0 ? Math.ceil(count / POINT_CHUNK) : 0;
         const maxChunksPerSubmit =
-          flushEncoder != null && count > 4_000_000
-            ? Math.max(1, Math.floor(pointDrawChunkSize(pointSize) / POINT_CHUNK))
-            : totalChunks;
+          flushEncoder != null ? Math.max(1, Math.floor(pointDrawChunkSize(pointSize) / POINT_CHUNK)) : totalChunks;
 
         if (totalChunks == 0 || totalChunks <= maxChunksPerSubmit) {
           let pass = beginLayerPass(encoder, textures, colorTexture, alphaTexture);

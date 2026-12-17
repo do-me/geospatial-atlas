@@ -121,7 +121,7 @@ fn category_group_count() -> u32 {
 fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
   let width = uniforms.density_width;
   let height = uniforms.density_height;
-  let index = id.y * 4096 + id.x; // 4096 = 64 * 64
+  let index = id.y * 65536 + id.x; // 65536 = 64 * 1024
   if (index >= uniforms.count) { return; }
   let point = get_point(index);
   let pos = uniforms.matrix * point.position;

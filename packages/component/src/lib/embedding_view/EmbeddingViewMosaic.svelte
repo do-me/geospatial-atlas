@@ -255,10 +255,10 @@
     ];
   }
 
-  function positionColumns(x: SQLField, y: SQLField): ColumnSpec[] {
+  function positionColumns(x: SQLField, y: SQLField, gis: boolean = isGis): ColumnSpec[] {
     const rawY = fieldExpr(y);
-    const yExpr = isGis
-      ? SQL.sql`(LN(TAN(PI()/4 + LEAST(GREATEST(${rawY}, -${MAX_MERCATOR_LAT}), ${MAX_MERCATOR_LAT}) * PI() / 360)) * 180 / PI())`
+    const yExpr = gis
+      ? SQL.sql`CASE WHEN ${rawY} IS NULL OR isnan(${rawY}) THEN 'NaN'::FLOAT ELSE (LN(TAN(PI()/4 + LEAST(GREATEST(${rawY}, -${MAX_MERCATOR_LAT}), ${MAX_MERCATOR_LAT}) * PI() / 360)) * 180 / PI())::FLOAT END`
       : rawY;
     return [
       { expr: fieldExpr(x), type: "float32" },
@@ -702,11 +702,13 @@
     let densityThreshold = spec.densityThreshold ?? null;
     let x = c.x!;
     let y = c.y!;
+    let gis = isGis;
     let query = {
       table: c.table,
       key: c.key,
       x,
       y,
+      isGis: gis,
       text: c.text,
       image: c.image,
       importance: c.importance,
@@ -728,14 +730,14 @@
       persistKey:
         layer.filter == null
           ? {
-              data: { table: c.table, x, y },
+              data: { table: c.table, x, y, isGis: gis },
               query: { text: c.text, image: c.image, importance: c.importance, identifier: c.key, stopWords },
             }
           : null,
       densityThreshold,
       ready,
       loadSnapshot: async () => {
-        let [cx, cy] = await currentStore.columns(c.table, c.key, positionColumns(x, y));
+        let [cx, cy] = await currentStore.columns(c.table, c.key, positionColumns(x, y, gis));
         let xs = cx as Float32Array<ArrayBuffer>;
         let ys = cy as Float32Array<ArrayBuffer>;
         // The viewport fits the unfiltered data, so it doesn't change with the filter.
@@ -744,8 +746,8 @@
       },
       queryClusterLabels: (clusters, snapshot, signal) =>
         c.image != null && c.importance != null
-          ? queryClusterImageLabels(currentStore, c, mask, clusters)
-          : queryClusterTextLabels(currentStore, c, mask, stopWords, clusters, snapshot, signal),
+          ? queryClusterImageLabels(currentStore, c, mask, clusters, gis)
+          : queryClusterTextLabels(currentStore, c, mask, stopWords, clusters, snapshot, gis, signal),
     };
   }
 
@@ -976,13 +978,14 @@
     stopWords: string[] | null,
     clusters: Rectangle[][],
     snapshot: LabelSnapshot,
+    gis: boolean,
     signal?: AbortSignal,
   ): Promise<(LabelContent | null)[]> {
     if (c.text == null) {
       return clusters.map(() => null);
     }
     let index: KeyIndex = await currentStore.keyIndex(c.table, c.key);
-    let [cx, cy] = await currentStore.columns(c.table, c.key, positionColumns(c.x!, c.y!));
+    let [cx, cy] = await currentStore.columns(c.table, c.key, positionColumns(c.x!, c.y!, gis));
     let keyExpr = await currentStore.keyExpressionOf(c.table, c.key);
     let summarizer = await textSummarizerCreate({ regions: clusters, stopWords: stopWords });
     let lastAdd: Promise<unknown> | null = null;
@@ -1010,7 +1013,7 @@
         for (let i = 0; i < keys.length; i++) {
           let p = index.positionOf(keys[i]);
           xs[i] = p >= 0 ? cx[p] : NaN;
-          ys[i] = p >= 0 ? (isGis ? Viewport.unprojectLat(cy[p]) : cy[p]) : NaN;
+          ys[i] = p >= 0 ? (gis ? Viewport.unprojectLat(cy[p]) : cy[p]) : NaN;
         }
         if (lastAdd != null) {
           await lastAdd;
@@ -1042,6 +1045,7 @@
     c: LayerColumns,
     mask: FilterMask | null,
     clusters: Rectangle[][],
+    gis: boolean,
   ): Promise<(LabelContent | null)[]> {
     let { image, importance } = c;
     if (image == null || importance == null) {
@@ -1049,7 +1053,7 @@
     }
     let index: KeyIndex = await currentStore.keyIndex(c.table, c.key);
     let [cx, cy, ci] = await currentStore.columns(c.table, c.key, [
-      ...positionColumns(c.x!, c.y!),
+      ...positionColumns(c.x!, c.y!, gis),
       { expr: fieldExpr(importance), type: "float64" },
     ]);
     let keyExpr = await currentStore.keyExpressionOf(c.table, c.key);
@@ -1060,7 +1064,7 @@
     let summarizer = new ImageSummarizer({ regions: clusters });
     let positions = maskPositions(mask);
     let unprojectY = (arr: ArrayLike<number>) => {
-      if (!isGis) return arr;
+      if (!gis) return arr;
       let out = new Float32Array(arr.length);
       for (let i = 0; i < arr.length; i++) {
         out[i] = Viewport.unprojectLat(arr[i]);
@@ -1073,7 +1077,7 @@
       let pick = <T extends ArrayLike<any>>(values: T) => Array.from(positions!, (p) => values[p]);
       summarizer.add({
         x: pick(cx),
-        y: isGis ? Array.from(positions!, (p) => Viewport.unprojectLat(cy[p])) : pick(cy),
+        y: gis ? Array.from(positions!, (p) => Viewport.unprojectLat(cy[p])) : pick(cy),
         importance: pick(ci),
         id: pick(index.keys),
       });

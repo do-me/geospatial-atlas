@@ -441,8 +441,9 @@ def _run_fast_path(
     is_gis = props.get("data", {}).get("projection", {}).get("isGis", False)
     if is_gis:
         y_expr = (
-            f'((LN(TAN(PI()/4 + LEAST(GREATEST("{y_col}", -85.05112878), 85.05112878) '
-            f"* PI() / 360)) * 180 / PI()))::FLOAT"
+            f'(CASE WHEN "{y_col}" IS NULL OR isnan("{y_col}") THEN \'NaN\'::FLOAT '
+            f'ELSE (LN(TAN(PI()/4 + LEAST(GREATEST("{y_col}", -85.05112878), 85.05112878) '
+            f"* PI() / 360)) * 180 / PI())::FLOAT END)::FLOAT"
         )
     else:
         y_expr = f'("{y_col}")::FLOAT'

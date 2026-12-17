@@ -574,7 +574,14 @@
         }
         if (localCanvas.style.transform) {
           requestAnimationFrame(() => {
-            if (renderer === submittedRenderer && !isInteracting) {
+            if (
+              renderer === submittedRenderer &&
+              myToken === _renderToken &&
+              !_renderInFlight &&
+              !_renderPending &&
+              !_needsRender &&
+              !isInteracting
+            ) {
               localCanvas.style.transform = "";
               bumpDbg("clearedViaGpuDone");
             }

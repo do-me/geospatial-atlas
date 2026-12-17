@@ -72,14 +72,22 @@ async function openView(page: Page, pointSize: number) {
       }
       return device;
     };
-    const draw = GPURenderPassEncoder.prototype.draw;
-    GPURenderPassEncoder.prototype.draw = function (vertices, instances = 1, firstVertex, firstInstance) {
-      if (vertices === 4) probe.maxDrawInstances = Math.max(probe.maxDrawInstances, instances);
-      return draw.call(this, vertices, instances, firstVertex, firstInstance);
+    const drawIndexed = GPURenderPassEncoder.prototype.drawIndexed;
+    GPURenderPassEncoder.prototype.drawIndexed = function (
+      indexCount,
+      instances = 1,
+      firstIndex,
+      baseVertex,
+      firstInstance,
+    ) {
+      if (indexCount > 0 && indexCount % 6 === 0) {
+        probe.maxDrawInstances = Math.max(probe.maxDrawInstances, (indexCount / 6) * instances);
+      }
+      return drawIndexed.call(this, indexCount, instances, firstIndex, baseVertex, firstInstance);
     };
     const writeBuffer = GPUQueue.prototype.writeBuffer;
     GPUQueue.prototype.writeBuffer = function (buffer, offset, source, dataOffset, size) {
-      if (buffer.size === 4288 && source instanceof ArrayBuffer && source.byteLength >= 224) {
+      if (buffer.size === 4256 && source instanceof ArrayBuffer && source.byteLength >= 224) {
         const floats = new Float32Array(source);
         if (floats[7] > 0) {
           probe.pointRadius = floats[7];
