@@ -47,7 +47,7 @@ jobs:
         include:
           - os: macos
             arch: arm64
-            runner: macos-15
+            runner: macos-latest
             electron_flag: --mac
           - os: linux
             arch: x64
