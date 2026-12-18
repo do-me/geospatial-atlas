@@ -7,43 +7,54 @@ releases used the `app-vX.Y.Z` prefix). The static web viewer is deployed
 manually; this fork does not publish Python or npm packages — see
 [`docs/RELEASING.md`](docs/RELEASING.md).
 
-## Unreleased
+## v0.0.11 — 2026-12-18
 
-Synchronized with `apple/embedding-atlas` v0.28.0 (`54e2011`, 31 commits since
-`24f30fa`). Desktop version remains v0.0.10.
+Source packages are synchronized with `apple/embedding-atlas` v0.28.0
+(`54e2011`, 38 commits since v0.0.10).
 
-- Adopt upstream multi-layer support for `EmbeddingView` / `EmbeddingViewMosaic`
-  (points, density, and canvas-rendered labels layers, SQL expression fields,
-  layer presets, spec editor, and `ColorPicker`), plus `overlay` and
-  `focusRequest` viewer props.
-- Adopt upstream's faster WebGPU renderer (GPU spatial grid sorting, viewport
-  culling, fused workgroup-reduced compaction, chunked indexed indirect draws,
-  area-coverage point rendering, `TableStore` with GPU bitset filter masks,
-  client-side `dataStats`, and SQL-expression `color_scale.ts`), superseding
-  fork-only workarounds (`category_column.ts` legend sorting, `queryApproximateDensity`,
-  `wg_config.ts`, and u32 unpack).
-- Retain all Geospatial Atlas features: MapLibre GL + PMTiles basemap, Mercator
-  Y projection, transparent GIS canvas blending, GeocoderSearch, basemap UI
-  controls, GIS auto-detection and WKB extraction, `shader-f16` → `f32` fallback,
-  deferred GPU resource cleanup and device-loss recovery, `streamingRestConnector`
-  (updated for `@uwdata/mosaic-core` `ArrowIPCBytes`), large-dataset GPU draw
-  chunking / sort guards, wide-integer table display, DuckDB 2.0 fast-load
-  compatibility, MCP Streamable HTTP + geo tools, and desktop packaging.
-- Adopt upstream UMAP 0.6 Rust/WebGPU port, `--category` / `default_charts_config`
-  backend options (wired into the GIS fast path as well), `HUGEINT` /
-  `TIMESTAMP_*` DuckDB type support, compressed JSON / query-string URL loading,
-  and `scripts/wasm-bindgen.sh`.
+### Added
 
-Previously synchronized through `24f30fa`:
+- Multi-layer `EmbeddingView` / `EmbeddingViewMosaic` support: stackable
+  points, density, and canvas-rendered labels layers with `LayerControls`,
+  layer presets, spec editor, `ColorPicker`, and SQL expression fields, plus
+  `overlay` and `focusRequest` viewer props.
+- Rust/WebGPU UMAP 0.6 port for in-browser projection.
+- Backend `--category` and `default_charts_config` options (also wired into
+  the GIS fast path), plus `--labels automatic|disabled`.
 
-- Fix notebook `selection(format="predicate")` to return the current SQL
-  predicate, or `None` when no filter is active.
-- Detect untagged MP3/MPEG audio and AAC ADTS frames, rejecting invalid
-  sync-like bytes and preserving image detection.
-- Use smaller AVIF documentation screenshots and frozen Python lockfiles
-  in tests and build helpers.
-- Update CI's Python/uv setup actions while retaining the fork's simplified
-  checks and manual-only Pages deployment.
+### Performance & Rendering
+
+- Adopted upstream's faster WebGPU renderer: GPU spatial grid sorting,
+  viewport culling, fused workgroup-reduced compaction, chunked indexed
+  indirect draws, area-coverage point rendering, `TableStore` with GPU
+  bitset filter masks (instant filtering without re-uploading points), and
+  client-side `dataStats`.
+- Replaced `ALTER TABLE` / `UPDATE` color-by mutations with SQL-expression
+  `color_scale.ts` so coloring large Parquet files no longer stalls on
+  view-to-table materialization.
+- Preserved all Geospatial Atlas features and large-scale safeguards:
+  MapLibre GL + PMTiles basemap, Mercator Y projection, transparent GIS
+  canvas blending, `GeocoderSearch`, basemap controls, GIS/WKB
+  auto-detection, `shader-f16` → `f32` fallback, deferred GPU cleanup and
+  device-loss recovery, `streamingRestConnector` (updated for
+  `@uwdata/mosaic-core` `ArrowIPCBytes`), area-bounded draw chunking,
+  65,536-stride `accumulate` dispatch, and 32-bit `UINTEGER` row IDs for
+  268M+ row datasets.
+
+### Fixed
+
+- Recognized DuckDB `ENUM(...)`, `HUGEINT`, `DECIMAL`, and
+  `TIMESTAMP_S`/`MS`/`NS` types so fast-loaded categorical and wide-numeric
+  columns work with `--category`, Color dropdowns, and charts.
+- Guarded `NULL`/`NaN` latitudes in Mercator SQL and `stdev()` so missing
+  coordinates no longer clamp to ±180° poles or distort default zoom.
+- Fixed MCP `select_bbox` to store unprojected geographic latitudes in
+  `brush`, scoped `autoLabels` cache keys by `isGis`, and guarded CSS-pan
+  transform cleanup during backpressure.
+- Upgraded backend/WASM to DuckDB 2.0, fixed notebook
+  `selection(format="predicate")`, improved untagged MP3/AAC and AVIF/HEIC
+  media detection, normalized Windows CRLF in `scripts/wasm-bindgen.sh`,
+  and collected Linux installers using package-manager architecture names.
 
 ## v0.0.10 — 2026-10-16
 

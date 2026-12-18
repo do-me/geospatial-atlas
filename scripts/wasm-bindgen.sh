@@ -12,14 +12,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-VERSION="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$ROOT/Cargo.lock")"
+VERSION="$(awk '{ gsub(/\r/, "") } /^name = "wasm-bindgen"$/ { getline; gsub(/\r/, ""); gsub(/version = |"/, ""); print; exit }' "$ROOT/Cargo.lock")"
 if [ -z "$VERSION" ]; then
   echo "Error: could not find the wasm-bindgen version in $ROOT/Cargo.lock" >&2
   exit 1
 fi
 
 # Use a matching global install if there is one.
-if command -v wasm-bindgen &> /dev/null && [ "$(wasm-bindgen --version)" = "wasm-bindgen $VERSION" ]; then
+if command -v wasm-bindgen &> /dev/null && [ "$(wasm-bindgen --version | tr -d '\r')" = "wasm-bindgen $VERSION" ]; then
   exec wasm-bindgen "$@"
 fi
 
